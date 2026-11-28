@@ -454,7 +454,10 @@ fn rejected_mutations_do_not_enter_wal() {
     let mut server = TestServer::spawn(command);
     server.wait_until_ready(&address);
 
-    let responses = run_cli(&config, "SET counter invalid\nINCR counter\nGET counter\nQUIT\n");
+    let responses = run_cli(
+        &config,
+        "SET counter invalid\nINCR counter\nGET counter\nQUIT\n",
+    );
     assert_eq!(responses.len(), 3);
     assert_eq!(responses[0], "OK");
     assert!(responses[1].contains("400"));
