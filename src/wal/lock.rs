@@ -174,8 +174,7 @@ mod tests {
         let alias = second.path().join("alias.log");
         symlink(&wal, &alias).unwrap();
 
-        let _owner =
-            acquire_persistence_locks(&first.path().join("snapshot.json"), &wal).unwrap();
+        let _owner = acquire_persistence_locks(&first.path().join("snapshot.json"), &wal).unwrap();
 
         // Both configurations resolve to the same WAL file. A second owner
         // must be rejected even though its configured directory differs.
