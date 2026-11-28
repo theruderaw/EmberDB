@@ -513,3 +513,88 @@ fn automatic_checkpoint_retains_sequence_across_crash() {
     assert_eq!(snapshot.last_sequence, 2);
     assert_eq!(fs::metadata(&wal_path).unwrap().len(), 0);
 }
+
+fn set_sync_mode(config_path: &Path, mode: &str) {
+    let mut config: serde_json::Value =
+        serde_json::from_slice(&fs::read(config_path).unwrap()).unwrap();
+    config["persistence"]["wal"] = serde_json::json!({
+        "sync_mode": mode,
+        "sync_interval_ms": 25,
+        "group_commit": {
+            "max_batch_size": 8,
+            "max_wait_ms": 10
+        }
+    });
+    fs::write(config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+}
+
+#[test]
+fn group_mode_recovers_concurrent_counter_updates() {
+    let (directory, command, address) = create_server();
+    let config = directory.path().join("config.json");
+    let wal_path = directory.path().join("wal.log");
+    set_sync_mode(&config, "group");
+
+    let mut server = TestServer::spawn(command);
+    server.wait_until_ready(&address);
+
+    let mut results = thread::scope(|scope| {
+        let handles: Vec<_> = (0..8)
+            .map(|_| scope.spawn(|| run_cli(&config, "INCR counter\nQUIT\n")))
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| {
+                handle.join().unwrap()[0]
+                    .strip_prefix("INTEGER ")
+                    .unwrap()
+                    .parse::<i64>()
+                    .unwrap()
+            })
+            .collect::<Vec<_>>()
+    });
+    results.sort_unstable();
+    assert_eq!(results, (1..=8).collect::<Vec<_>>());
+
+    let records = emberdb::wal::reader::read_wal(&wal_path).unwrap().records;
+    assert_eq!(records.len(), 8);
+    assert_eq!(records.last().unwrap().sequence, 8);
+
+    server.child.kill().unwrap();
+    assert!(!server.child.wait().unwrap().success());
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ember-server"));
+    configure_process(&mut command, &config);
+    let mut restored = TestServer::spawn(command);
+    restored.wait_until_ready(&address);
+    assert_eq!(run_cli(&config, "GET counter\nQUIT\n"), ["VALUE 8"]);
+    restored.shutdown();
+}
+
+#[test]
+fn periodic_and_os_modes_checkpoint_on_graceful_shutdown() {
+    for mode in ["periodic", "os"] {
+        let (directory, command, address) = create_server();
+        let config = directory.path().join("config.json");
+        let snapshot_path = directory.path().join("snapshot.json");
+        let wal_path = directory.path().join("wal.log");
+        set_sync_mode(&config, mode);
+
+        let mut server = TestServer::spawn(command);
+        server.wait_until_ready(&address);
+        assert_eq!(
+            run_cli(&config, "SET counter 10\nINCR counter\nQUIT\n"),
+            ["OK", "INTEGER 11"]
+        );
+
+        thread::sleep(Duration::from_millis(60));
+        let records = emberdb::wal::reader::read_wal(&wal_path).unwrap().records;
+        assert_eq!(records.len(), 2);
+        server.shutdown();
+
+        let snapshot = load_snapshot(&snapshot_path).unwrap().unwrap();
+        assert_eq!(snapshot.last_sequence, 2);
+        assert_eq!(snapshot.entries[0].value, b"11");
+        assert_eq!(fs::metadata(&wal_path).unwrap().len(), 0);
+    }
+}

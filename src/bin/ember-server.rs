@@ -1,5 +1,5 @@
 use emberdb::codec::{CodecError, ErrorCode, Response, decode_request, encode_response};
-use emberdb::config::{AppConfig, ServerConfig, WalSyncMode};
+use emberdb::config::{AppConfig, ServerConfig};
 use emberdb::connection::ConnectionLimiter;
 use emberdb::protocol::{read_frame, write_frame};
 use emberdb::store::Store;
@@ -29,7 +29,6 @@ fn send_response(stream: &mut TcpStream, response: &Response) -> io::Result<()> 
 
 fn handle_client(
     mut stream: TcpStream,
-    store: &Store,
     wal: &WalRunner,
     config: &ServerConfig,
     shutdown: &AtomicBool,
@@ -69,7 +68,7 @@ fn handle_client(
         };
 
         let response = match decode_request(&payload) {
-            Ok(request) => wal.execute(store, request),
+            Ok(request) => wal.execute(request),
 
             Err(CodecError::Malformed) => Response::Error(ErrorCode::BadRequest),
 
@@ -91,12 +90,6 @@ fn handle_client(
 fn main() -> io::Result<()> {
     // Configuration and shared server resources.
     let app_config = AppConfig::load()?;
-    if app_config.persistence.wal.sync_mode != WalSyncMode::Always {
-        return Err(io::Error::new(
-            ErrorKind::Unsupported,
-            "only always WAL synchronization is currently implemented",
-        ));
-    }
     let _persistence_locks = acquire_persistence_locks(
         &app_config.persistence.snapshot_path,
         &app_config.persistence.wal.path,
@@ -159,7 +152,12 @@ fn main() -> io::Result<()> {
     {
         writer.checkpoint(&snapshot_path, &recovery.snapshot)?;
     }
-    let wal = Arc::new(WalRunner::new(writer, snapshot_path.clone()));
+    let wal = Arc::new(WalRunner::new(
+        store,
+        writer,
+        snapshot_path.clone(),
+        app_config.persistence.wal,
+    )?);
 
     drop(recovery);
 
@@ -223,7 +221,6 @@ fn main() -> io::Result<()> {
                 };
 
                 // Clone shared state for the new worker.
-                let store = Arc::clone(&store);
                 let wal = Arc::clone(&wal);
                 let config = Arc::clone(&config);
                 let worker_shutdown = Arc::clone(&shutdown);
@@ -233,9 +230,7 @@ fn main() -> io::Result<()> {
                     // Dropping it releases the connection slot.
                     let _permit = permit;
 
-                    if let Err(error) =
-                        handle_client(stream, &store, &wal, &config, &worker_shutdown)
-                    {
+                    if let Err(error) = handle_client(stream, &wal, &config, &worker_shutdown) {
                         eprintln!("Client error: {error}");
                     }
                 }) {
@@ -279,7 +274,7 @@ fn main() -> io::Result<()> {
     if limiter.active() == 0 {
         println!("All client connections closed");
 
-        let entries = wal.checkpoint(&store)?;
+        let entries = wal.checkpoint()?;
 
         println!(
             "Snapshot saved: {} entries to {}",
