@@ -113,12 +113,14 @@ fn main() -> io::Result<()> {
 
     let store = Arc::new(Store::new());
 
-    store.restore(&recovery.snapshot).map_err(|error| {
-        io::Error::new(
-            ErrorKind::InvalidData,
-            format!("recovered data restoration failed: {error:?}"),
-        )
-    })?;
+    store
+        .restore_at(&recovery.snapshot, recovery_timestamp)
+        .map_err(|error| {
+            io::Error::new(
+                ErrorKind::InvalidData,
+                format!("recovered data restoration failed: {error:?}"),
+            )
+        })?;
 
     println!(
         "Recovery complete: {} entries, {} replayed commands, last sequence {}",

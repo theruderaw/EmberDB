@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::RwLock;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::persistence::{SNAPSHOT_VERSION, Snapshot, SnapshotEntry};
 
@@ -25,7 +25,7 @@ pub enum RestoreError {
 #[derive(Debug, Clone)]
 struct Entry {
     value: Vec<u8>,
-    expires_at: Option<Instant>,
+    expires_at: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,10 +40,19 @@ pub struct Store {
     entries: RwLock<HashMap<Vec<u8>, Entry>>,
 }
 
+/// Absolute time shared by live execution, snapshots and WAL replay.
+pub fn unix_timestamp_ms() -> Result<u64, StoreError> {
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| StoreError::InvalidExpiration)?
+        .as_millis();
+    u64::try_from(millis).map_err(|_| StoreError::InvalidExpiration)
+}
+
 impl Entry {
-    fn is_expired(&self) -> bool {
+    fn is_expired_at(&self, timestamp: u64) -> bool {
         self.expires_at
-            .is_some_and(|deadline| Instant::now() >= deadline)
+            .is_some_and(|deadline| timestamp >= deadline)
     }
 }
 
@@ -67,7 +76,11 @@ impl Store {
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
         let mut entries = self.entries.write().map_err(|_| StoreError::LockPoisoned)?;
 
-        if entries.get(key).is_some_and(|entry| entry.is_expired()) {
+        let timestamp = unix_timestamp_ms()?;
+        if entries
+            .get(key)
+            .is_some_and(|entry| entry.is_expired_at(timestamp))
+        {
             entries.remove(key);
             return Ok(None);
         }
@@ -77,7 +90,7 @@ impl Store {
     pub fn ttl(&self, key: &[u8]) -> Result<Ttl, StoreError> {
         let mut entries = self.entries.write().map_err(|_| StoreError::LockPoisoned)?;
 
-        let now = Instant::now();
+        let now = unix_timestamp_ms()?;
 
         let Some(entry) = entries.get(key) else {
             return Ok(Ttl::Missing);
@@ -93,19 +106,26 @@ impl Store {
                 Ok(Ttl::Missing)
             }
 
-            Some(deadline) => Ok(Ttl::ExpiresIn(deadline.duration_since(now))),
+            Some(deadline) => Ok(Ttl::ExpiresIn(Duration::from_millis(deadline - now))),
         }
     }
 
     pub fn delete(&self, key: &[u8]) -> Result<bool, StoreError> {
         let mut entries = self.entries.write().map_err(|_| StoreError::LockPoisoned)?;
-        Ok(entries.remove(key).is_some_and(|entry| !entry.is_expired()))
+        let timestamp = unix_timestamp_ms()?;
+        Ok(entries
+            .remove(key)
+            .is_some_and(|entry| !entry.is_expired_at(timestamp)))
     }
 
     pub fn exists(&self, key: &[u8]) -> Result<bool, StoreError> {
         let mut entries = self.entries.write().map_err(|_| StoreError::LockPoisoned)?;
 
-        if entries.get(key).is_some_and(|entry| entry.is_expired()) {
+        let timestamp = unix_timestamp_ms()?;
+        if entries
+            .get(key)
+            .is_some_and(|entry| entry.is_expired_at(timestamp))
+        {
             entries.remove(key);
             return Ok(false);
         }
@@ -116,11 +136,12 @@ impl Store {
     pub fn expire(&self, key: &[u8], ttl: Duration) -> Result<bool, StoreError> {
         let mut entries = self.entries.write().map_err(|_| StoreError::LockPoisoned)?;
 
+        let timestamp = unix_timestamp_ms()?;
         let Some(entry) = entries.get_mut(key) else {
             return Ok(false);
         };
 
-        if entry.is_expired() {
+        if entry.is_expired_at(timestamp) {
             entries.remove(key);
             return Ok(false);
         }
@@ -130,8 +151,10 @@ impl Store {
             return Ok(true);
         }
 
-        let deadline = Instant::now()
-            .checked_add(ttl)
+        let duration_ms =
+            u64::try_from(ttl.as_millis()).map_err(|_| StoreError::InvalidExpiration)?;
+        let deadline = timestamp
+            .checked_add(duration_ms)
             .ok_or(StoreError::InvalidExpiration)?;
         entry.expires_at = Some(deadline);
         Ok(true)
@@ -152,34 +175,14 @@ impl Store {
     pub fn snapshot_at_sequence(&self, last_sequence: u64) -> Result<Snapshot, StoreError> {
         let entries = self.entries.read().map_err(|_| StoreError::LockPoisoned)?;
 
-        let now = Instant::now();
-        let wall_now = SystemTime::now();
-
+        let timestamp = unix_timestamp_ms()?;
         let mut snapshot_entries = Vec::with_capacity(entries.len());
 
         for (key, entry) in entries.iter() {
-            let expires_at_unix_ms = match entry.expires_at {
-                None => None,
-
-                Some(deadline) => {
-                    if deadline <= now {
-                        continue;
-                    }
-
-                    let remaining = deadline.duration_since(now);
-
-                    let absolute = wall_now
-                        .checked_add(remaining)
-                        .ok_or(StoreError::InvalidExpiration)?;
-
-                    let milliseconds = absolute
-                        .duration_since(UNIX_EPOCH)
-                        .map_err(|_| StoreError::InvalidExpiration)?
-                        .as_millis();
-
-                    Some(u64::try_from(milliseconds).map_err(|_| StoreError::InvalidExpiration)?)
-                }
-            };
+            if entry.is_expired_at(timestamp) {
+                continue;
+            }
+            let expires_at_unix_ms = entry.expires_at;
 
             snapshot_entries.push(SnapshotEntry {
                 key: key.clone(),
@@ -196,20 +199,17 @@ impl Store {
     }
 
     pub fn restore(&self, snapshot: &Snapshot) -> Result<(), RestoreError> {
+        let timestamp = unix_timestamp_ms().map_err(|_| RestoreError::InvalidExpiration)?;
+        self.restore_at(snapshot, timestamp)
+    }
+
+    pub fn restore_at(&self, snapshot: &Snapshot, timestamp: u64) -> Result<(), RestoreError> {
         // 1. Check snapshot compatibility.
         if snapshot.version != SNAPSHOT_VERSION {
             return Err(RestoreError::UnsupportedVersion(snapshot.version));
         }
 
-        // 2. Capture the current wall-clock and monotonic times.
-        let now_unix_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| RestoreError::InvalidExpiration)?
-            .as_millis();
-
-        let now = Instant::now();
-
-        // 3. Build the replacement database independently.
+        // 2. Build the replacement database independently.
         let mut restored = HashMap::with_capacity(snapshot.entries.len());
         let mut seen = HashSet::with_capacity(snapshot.entries.len());
 
@@ -218,22 +218,10 @@ impl Store {
                 return Err(RestoreError::DuplicateKey);
             }
 
-            let expires_at = match item.expires_at_unix_ms {
-                None => None,
-                Some(timestamp) if u128::from(timestamp) <= now_unix_ms => {
-                    continue;
-                }
-                Some(timestamp) => {
-                    let remaining_ms = u64::try_from(u128::from(timestamp) - now_unix_ms)
-                        .map_err(|_| RestoreError::InvalidExpiration)?;
-
-                    let deadline = now
-                        .checked_add(Duration::from_millis(remaining_ms))
-                        .ok_or(RestoreError::InvalidExpiration)?;
-
-                    Some(deadline)
-                }
-            };
+            let expires_at = item.expires_at_unix_ms;
+            if expires_at.is_some_and(|deadline| deadline <= timestamp) {
+                continue;
+            }
 
             restored.insert(
                 item.key.clone(),
@@ -257,7 +245,11 @@ impl Store {
     fn change_by(&self, key: &[u8], delta: i64) -> Result<i64, StoreError> {
         let mut entries = self.entries.write().map_err(|_| StoreError::LockPoisoned)?;
 
-        let (current, expires_at) = match entries.get(key).filter(|entry| !entry.is_expired()) {
+        let timestamp = unix_timestamp_ms()?;
+        let (current, expires_at) = match entries
+            .get(key)
+            .filter(|entry| !entry.is_expired_at(timestamp))
+        {
             Some(entry) => {
                 let text =
                     std::str::from_utf8(&entry.value).map_err(|_| StoreError::InvalidInteger)?;
@@ -354,7 +346,7 @@ mod tests {
                 b"expired".to_vec(),
                 Entry {
                     value: b"old".to_vec(),
-                    expires_at: Some(Instant::now() - Duration::from_secs(1)),
+                    expires_at: Some(unix_timestamp_ms().unwrap() - 1000),
                 },
             );
 
@@ -362,7 +354,7 @@ mod tests {
                 b"active".to_vec(),
                 Entry {
                     value: b"new".to_vec(),
-                    expires_at: Some(Instant::now() + Duration::from_secs(60)),
+                    expires_at: Some(unix_timestamp_ms().unwrap() + 60_000),
                 },
             );
         }
@@ -414,7 +406,7 @@ mod tests {
                 b"expired".to_vec(),
                 Entry {
                     value: b"old".to_vec(),
-                    expires_at: Some(Instant::now() - Duration::from_secs(1)),
+                    expires_at: Some(unix_timestamp_ms().unwrap() - 1000),
                 },
             );
         }
@@ -449,7 +441,7 @@ mod tests {
                 b"stale".to_vec(),
                 Entry {
                     value: b"old".to_vec(),
-                    expires_at: Some(Instant::now() - Duration::from_secs(1)),
+                    expires_at: Some(unix_timestamp_ms().unwrap() - 1000),
                 },
             );
         }
@@ -502,7 +494,7 @@ mod tests {
                 b"expired".to_vec(),
                 Entry {
                     value: b"old".to_vec(),
-                    expires_at: Some(Instant::now() - Duration::from_secs(1)),
+                    expires_at: Some(unix_timestamp_ms().unwrap() - 1000),
                 },
             );
         }
@@ -528,7 +520,7 @@ mod tests {
                 b"stale".to_vec(),
                 Entry {
                     value: b"old".to_vec(),
-                    expires_at: Some(Instant::now() - Duration::from_secs(1)),
+                    expires_at: Some(unix_timestamp_ms().unwrap() - 1000),
                 },
             );
         }
@@ -627,7 +619,7 @@ mod tests {
                 b"stale".to_vec(),
                 Entry {
                     value: b"old".to_vec(),
-                    expires_at: Some(Instant::now() - Duration::from_secs(1)),
+                    expires_at: Some(unix_timestamp_ms().unwrap() - 1000),
                 },
             );
         }
