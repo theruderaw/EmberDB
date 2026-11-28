@@ -6,14 +6,19 @@ Retrospective ADRs document the implementation at [main `486ea08`](https://githu
 
 | ADR | Decision | Status |
 | --- | --- | --- |
-| [ADR-001](ADR-001-binary-key-value-storage.md) | Binary key-value storage and synchronization | Implemented (retrospective) |
-| [ADR-002](ADR-002-key-expiration.md) | Key expiration and TTL semantics | Implemented (retrospective) |
-| [ADR-003](ADR-003-atomic-integer-counters.md) | Atomic integer counters over byte values | Implemented (retrospective) |
-| [ADR-004](ADR-004-snapshot-persistence.md) | Versioned snapshot persistence | Implemented (retrospective) |
-| [ADR-005](ADR-005-binary-tcp-protocol.md) | Versioned binary TCP protocol | Implemented (retrospective) |
-| [ADR-006](ADR-006-bounded-server-lifecycle.md) | Bounded TCP connections and server shutdown | Implemented (retrospective) |
-| [ADR-007](ADR-007-runtime-configuration.md) | File-based runtime configuration with environment overrides | Implemented (retrospective) |
-| [ADR-008](ADR-008-isolated-integration-tests.md) | Isolated integration tests and CI | Implemented (retrospective) |
+| [ADR-001](adrs/ADR-001-binary-key-value-storage.md) | Binary key-value storage and synchronization | Implemented (retrospective) |
+| [ADR-002](adrs/ADR-002-key-expiration.md) | Key expiration and TTL semantics | Implemented (retrospective) |
+| [ADR-003](adrs/ADR-003-atomic-integer-counters.md) | Atomic integer counters over byte values | Implemented (retrospective) |
+| [ADR-004](adrs/ADR-004-snapshot-persistence.md) | Versioned snapshot persistence | Implemented (retrospective) |
+| [ADR-005](adrs/ADR-005-binary-tcp-protocol.md) | Versioned binary TCP protocol | Implemented (retrospective) |
+| [ADR-006](adrs/ADR-006-bounded-server-lifecycle.md) | Bounded TCP connections and server shutdown | Implemented (retrospective) |
+| [ADR-007](adrs/ADR-007-runtime-configuration.md) | File-based runtime configuration with environment overrides | Implemented (retrospective) |
+| [ADR-008](adrs/ADR-008-isolated-integration-tests.md) | Isolated integration tests and CI | Implemented (retrospective) |
+
+## Documentation structure
+
+- [`adrs/`](adrs/): architecture decision records, including proposed and superseded records.
+- [`decision-tracker/`](decision-tracker/README.md): open design questions, candidate directions and decision outcomes; this tracker does not grant architectural acceptance or implementation authorisation.
 
 ## Exclusions
 
