@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::RwLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::codec::{ErrorCode, Request, Response};
 use crate::persistence::{SNAPSHOT_VERSION, Snapshot, SnapshotEntry};
 
 #[derive(Debug)]
@@ -166,6 +167,112 @@ impl Store {
 
     pub fn decrement(&self, key: &[u8]) -> Result<i64, StoreError> {
         self.change_by(key, -1)
+    }
+
+    /// Validate and prepare a mutation under the store lock. The persistence
+    /// callback runs before publication and receives the exact execution time.
+    pub(crate) fn mutate_logged(
+        &self,
+        request: &Request,
+        persist: impl FnOnce(u64) -> std::io::Result<()>,
+    ) -> Response {
+        let Ok(mut entries) = self.entries.write() else {
+            return Response::Error(ErrorCode::InternalServerError);
+        };
+        let Ok(timestamp) = unix_timestamp_ms() else {
+            return Response::Error(ErrorCode::InternalServerError);
+        };
+
+        let (key, replacement, response) = match request {
+            Request::Set { key, value } => (
+                key,
+                Some(Entry {
+                    value: value.clone(),
+                    expires_at: None,
+                }),
+                Response::Ok,
+            ),
+            Request::Delete { key } => {
+                let exists = entries
+                    .get(key)
+                    .is_some_and(|entry| !entry.is_expired_at(timestamp));
+                (key, None, Response::Integer(i64::from(exists)))
+            }
+            Request::Expire { key, seconds } => {
+                let current = entries
+                    .get(key)
+                    .filter(|entry| !entry.is_expired_at(timestamp));
+                match current {
+                    None => (key, None, Response::Integer(0)),
+                    Some(_) if *seconds <= 0 => (key, None, Response::Integer(1)),
+                    Some(entry) => {
+                        let Some(deadline) = (*seconds as u64)
+                            .checked_mul(1000)
+                            .and_then(|duration| timestamp.checked_add(duration))
+                        else {
+                            return Response::Error(ErrorCode::BadRequest);
+                        };
+                        (
+                            key,
+                            Some(Entry {
+                                value: entry.value.clone(),
+                                expires_at: Some(deadline),
+                            }),
+                            Response::Integer(1),
+                        )
+                    }
+                }
+            }
+            Request::Increment { key } | Request::Decrement { key } => {
+                let current = entries
+                    .get(key)
+                    .filter(|entry| !entry.is_expired_at(timestamp));
+                let (number, expires_at) = match current {
+                    Some(entry) => {
+                        let Ok(text) = std::str::from_utf8(&entry.value) else {
+                            return Response::Error(ErrorCode::BadRequest);
+                        };
+                        let Ok(number) = text.parse::<i64>() else {
+                            return Response::Error(ErrorCode::BadRequest);
+                        };
+                        (number, entry.expires_at)
+                    }
+                    None => (0, None),
+                };
+                let delta = if matches!(request, Request::Increment { .. }) {
+                    1
+                } else {
+                    -1
+                };
+                let Some(next) = number.checked_add(delta) else {
+                    return Response::Error(ErrorCode::BadRequest);
+                };
+                (
+                    key,
+                    Some(Entry {
+                        value: next.to_string().into_bytes(),
+                        expires_at,
+                    }),
+                    Response::Integer(next),
+                )
+            }
+            _ => return Response::Error(ErrorCode::InternalServerError),
+        };
+
+        if let Err(error) = persist(timestamp) {
+            eprintln!("WAL mutation persistence failed: {error}");
+            return Response::Error(ErrorCode::ServiceUnavailable);
+        }
+
+        match replacement {
+            Some(entry) => {
+                entries.insert(key.clone(), entry);
+            }
+            None => {
+                entries.remove(key);
+            }
+        }
+        response
     }
 
     pub fn snapshot(&self) -> Result<Snapshot, StoreError> {
@@ -763,5 +870,61 @@ mod tests {
         assert_eq!(snapshot.version, SNAPSHOT_VERSION);
         assert_eq!(snapshot.last_sequence, 42);
         assert_eq!(snapshot.entries.len(), 1);
+    }
+
+    #[test]
+    fn logged_mutation_uses_the_persisted_timestamp() {
+        let store = Store::new();
+        store.set(b"key".to_vec(), b"value".to_vec()).unwrap();
+        let mut recorded = None;
+        let response = store.mutate_logged(
+            &Request::Expire {
+                key: b"key".to_vec(),
+                seconds: 60,
+            },
+            |timestamp| {
+                recorded = Some(timestamp);
+                Ok(())
+            },
+        );
+
+        assert_eq!(response, Response::Integer(1));
+        let snapshot = store.snapshot().unwrap();
+        assert_eq!(
+            snapshot.entries[0].expires_at_unix_ms,
+            Some(recorded.unwrap() + 60_000)
+        );
+    }
+
+    #[test]
+    fn failed_persistence_does_not_publish_mutation() {
+        let store = Store::new();
+        store.set(b"key".to_vec(), b"10".to_vec()).unwrap();
+
+        let response = store.mutate_logged(
+            &Request::Increment {
+                key: b"key".to_vec(),
+            },
+            |_| Err(std::io::Error::other("simulated WAL failure")),
+        );
+
+        assert_eq!(response, Response::Error(ErrorCode::ServiceUnavailable));
+        assert_eq!(store.get(b"key").unwrap(), Some(b"10".to_vec()));
+    }
+
+    #[test]
+    fn invalid_mutation_does_not_call_persistence() {
+        let store = Store::new();
+        store.set(b"key".to_vec(), b"invalid".to_vec()).unwrap();
+
+        let response = store.mutate_logged(
+            &Request::Increment {
+                key: b"key".to_vec(),
+            },
+            |_| panic!("invalid mutation must not enter WAL"),
+        );
+
+        assert_eq!(response, Response::Error(ErrorCode::BadRequest));
+        assert_eq!(store.get(b"key").unwrap(), Some(b"invalid".to_vec()));
     }
 }
