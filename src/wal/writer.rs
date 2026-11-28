@@ -170,6 +170,10 @@ impl WalWriter {
         self.size >= WAL_CHECKPOINT_THRESHOLD_BYTES
     }
 
+    pub(crate) fn suspend(&mut self) {
+        self.failed = true;
+    }
+
     pub fn is_failed(&self) -> bool {
         self.failed
     }

@@ -320,6 +320,8 @@ fn wal_recovery_survives_restart_without_duplicate_replay() {
 
     assert_eq!(run_cli(&config, "GET counter\nQUIT\n"), ["VALUE 11"],);
 
+    // Recovery does not alter the valid WAL prefix before checkpointing.
+    assert_eq!(fs::read(&wal_path).unwrap(), wal_bytes);
     server.shutdown();
 
     // Graceful shutdown must preserve the recovered sequence.
@@ -330,10 +332,10 @@ fn wal_recovery_survives_restart_without_duplicate_replay() {
     assert_eq!(snapshot.entries[0].key, b"counter");
     assert_eq!(snapshot.entries[0].value, b"11");
 
-    // Recovery must not modify the WAL.
-    assert_eq!(fs::read(&wal_path).unwrap(), wal_bytes,);
+    // The graceful checkpoint compacts the WAL after saving the snapshot.
+    assert_eq!(fs::metadata(&wal_path).unwrap().len(), 0);
 
-    // Second startup: snapshot + previously replayed WAL.
+    // Second startup: restore the checkpoint without duplicate replay.
     let mut command = Command::new(env!("CARGO_BIN_EXE_ember-server"));
 
     configure_process(&mut command, &config);
@@ -466,4 +468,48 @@ fn rejected_mutations_do_not_enter_wal() {
     let records = emberdb::wal::reader::read_wal(&wal_path).unwrap().records;
     assert_eq!(records.len(), 1);
     server.shutdown();
+}
+
+#[test]
+fn automatic_checkpoint_retains_sequence_across_crash() {
+    let (directory, command, address) = create_server();
+    let config = directory.path().join("config.json");
+    let snapshot_path = directory.path().join("snapshot.json");
+    let wal_path = directory.path().join("wal.log");
+
+    let mut server = TestServer::spawn(command);
+    server.wait_until_ready(&address);
+
+    let value = "x".repeat(emberdb::config::WAL_CHECKPOINT_THRESHOLD_BYTES as usize);
+    assert_eq!(
+        run_cli(&config, &format!("SET large {value}\nQUIT\n")),
+        ["OK"]
+    );
+
+    let snapshot = load_snapshot(&snapshot_path).unwrap().unwrap();
+    assert_eq!(snapshot.last_sequence, 1);
+    assert_eq!(fs::metadata(&wal_path).unwrap().len(), 0);
+
+    assert_eq!(run_cli(&config, "INCR counter\nQUIT\n"), ["INTEGER 1"]);
+    let records = emberdb::wal::reader::read_wal(&wal_path).unwrap().records;
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].sequence, 2);
+
+    server.child.kill().unwrap();
+    assert!(!server.child.wait().unwrap().success());
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ember-server"));
+    configure_process(&mut command, &config);
+    let mut restored = TestServer::spawn(command);
+    restored.wait_until_ready(&address);
+
+    assert_eq!(
+        run_cli(&config, "EXISTS large\nGET counter\nQUIT\n"),
+        ["INTEGER 1", "VALUE 1"]
+    );
+    restored.shutdown();
+
+    let snapshot = load_snapshot(&snapshot_path).unwrap().unwrap();
+    assert_eq!(snapshot.last_sequence, 2);
+    assert_eq!(fs::metadata(&wal_path).unwrap().len(), 0);
 }

@@ -1,6 +1,7 @@
 //! Serialize WAL-backed mutations and publish only after persistence succeeds.
 
 use std::io;
+use std::path::PathBuf;
 use std::sync::Mutex;
 
 use crate::codec::{ErrorCode, Request, Response, encode_request};
@@ -11,12 +12,14 @@ use crate::wal::writer::WalWriter;
 
 pub struct WalRunner {
     writer: Mutex<WalWriter>,
+    snapshot_path: PathBuf,
 }
 
 impl WalRunner {
-    pub fn new(writer: WalWriter) -> Self {
+    pub fn new(writer: WalWriter, snapshot_path: PathBuf) -> Self {
         Self {
             writer: Mutex::new(writer),
+            snapshot_path,
         }
     }
 
@@ -39,7 +42,7 @@ impl WalRunner {
             return Response::Error(ErrorCode::ServiceUnavailable);
         }
 
-        store.mutate_logged(&request, |timestamp| {
+        let response = store.mutate_logged(&request, |timestamp| {
             let sequence = writer
                 .last_sequence()
                 .checked_add(1)
@@ -54,7 +57,44 @@ impl WalRunner {
                 payload,
             })?;
             writer.sync()
-        })
+        });
+
+        // A successful edit is already committed. If checkpointing fails,
+        // suspend subsequent writes without changing its response.
+        if !matches!(response, Response::Error(_))
+            && writer.checkpoint_required()
+            && let Err(error) = self.checkpoint_locked(store, &mut writer)
+        {
+            eprintln!("Automatic WAL checkpoint failed: {error}");
+        }
+
+        response
+    }
+
+    pub fn checkpoint(&self, store: &Store) -> io::Result<usize> {
+        let mut writer = self
+            .writer
+            .lock()
+            .map_err(|_| io::Error::other("WAL runner lock poisoned"))?;
+        self.checkpoint_locked(store, &mut writer)
+    }
+
+    fn checkpoint_locked(&self, store: &Store, writer: &mut WalWriter) -> io::Result<usize> {
+        if writer.is_failed() {
+            return Err(io::Error::other("WAL writer requires recovery"));
+        }
+        let snapshot = match store.snapshot_at_sequence(writer.last_sequence()) {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                writer.suspend();
+                return Err(io::Error::other(format!(
+                    "snapshot creation failed: {error:?}"
+                )));
+            }
+        };
+
+        writer.checkpoint(&self.snapshot_path, &snapshot)?;
+        Ok(snapshot.entries.len())
     }
 
     pub fn last_sequence(&self) -> io::Result<u64> {

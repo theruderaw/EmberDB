@@ -1,7 +1,6 @@
 use emberdb::codec::{CodecError, ErrorCode, Response, decode_request, encode_response};
 use emberdb::config::{AppConfig, ServerConfig, WalSyncMode};
 use emberdb::connection::ConnectionLimiter;
-use emberdb::persistence::save_snapshot;
 use emberdb::protocol::{read_frame, write_frame};
 use emberdb::store::Store;
 use emberdb::wal::lock::acquire_persistence_locks;
@@ -12,11 +11,10 @@ use emberdb::wal::writer::WalWriter;
 
 use std::io::{self, ErrorKind};
 use std::net::{TcpListener, TcpStream};
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use std::{fs, thread};
+use std::thread;
 
 fn send_response(stream: &mut TcpStream, response: &Response) -> io::Result<()> {
     let payload = encode_response(response).map_err(|error| {
@@ -161,7 +159,7 @@ fn main() -> io::Result<()> {
     {
         writer.checkpoint(&snapshot_path, &recovery.snapshot)?;
     }
-    let wal = Arc::new(WalRunner::new(writer));
+    let wal = Arc::new(WalRunner::new(writer, snapshot_path.clone()));
 
     drop(recovery);
 
@@ -281,24 +279,13 @@ fn main() -> io::Result<()> {
     if limiter.active() == 0 {
         println!("All client connections closed");
 
-        let snapshot = store
-            .snapshot_at_sequence(wal.last_sequence()?)
-            .map_err(|error| io::Error::other(format!("snapshot creation failed: {error:?}")))?;
-
-        let parent = snapshot_path
-            .parent()
-            .filter(|path| !path.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-
-        fs::create_dir_all(parent)?;
-
-        save_snapshot(&snapshot_path, &snapshot)?;
+        let entries = wal.checkpoint(&store)?;
 
         println!(
             "Snapshot saved: {} entries to {}",
-            snapshot.entries.len(),
+            entries,
             snapshot_path.display()
-        )
+        );
     } else {
         eprintln!("Exiting with active connections; snapshot skipped to avoid concurrent writes")
     }
