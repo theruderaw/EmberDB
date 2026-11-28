@@ -1032,4 +1032,91 @@ mod tests {
         );
         assert_eq!(store.get(b"counter").unwrap(), Some(b"10".to_vec()));
     }
+
+    #[test]
+    fn read_expiration_must_not_diverge_from_replay_after_clock_rollback() {
+        use crate::codec::encode_request;
+        use crate::wal::replay::ReplayState;
+
+        // Simulate a forward clock observation by GET, followed by a mutation
+        // whose authoritative timestamp is earlier than that observation.
+        // No system clock changes or sleeps are required.
+        let observed = unix_timestamp_ms().unwrap();
+        let deadline = observed - 1000;
+        let edit_timestamp = deadline - 1;
+        let snapshot = Snapshot {
+            version: SNAPSHOT_VERSION,
+            last_sequence: 0,
+            entries: vec![SnapshotEntry {
+                key: b"counter".to_vec(),
+                value: b"10".to_vec(),
+                expires_at_unix_ms: Some(deadline),
+            }],
+        };
+
+        let store = Store::new();
+        store.restore_at(&snapshot, edit_timestamp).unwrap();
+        assert_eq!(store.get(b"counter").unwrap(), None);
+
+        let request = Request::Increment {
+            key: b"counter".to_vec(),
+        };
+        let entries = store.entries.read().unwrap();
+        let current = entries
+            .get(b"counter".as_slice())
+            .filter(|entry| !entry.is_expired_at(edit_timestamp));
+        let (_, live_response) =
+            Store::prepare_mutation(&request, current, edit_timestamp).unwrap();
+
+        let mut replay = ReplayState::from_snapshot(snapshot).unwrap();
+        replay
+            .apply(&encode_request(&request).unwrap(), edit_timestamp)
+            .unwrap();
+        let recovered = replay.into_snapshot(1, edit_timestamp);
+        let replayed_value = std::str::from_utf8(&recovered.entries[0].value)
+            .unwrap()
+            .parse::<i64>()
+            .unwrap();
+
+        assert_eq!(live_response, Response::Integer(replayed_value));
+    }
+
+    #[test]
+    fn failed_acknowledgement_does_not_guarantee_wal_rollback() {
+        use crate::codec::encode_request;
+        use crate::wal::record::{RecordKind, WalRecord};
+        use crate::wal::recovery::recover;
+        use crate::wal::writer::WalWriter;
+
+        let directory = tempfile::tempdir().unwrap();
+        let wal_path = directory.path().join("wal.log");
+        let snapshot_path = directory.path().join("snapshot.json");
+        let store = Store::new();
+        let mut writer = WalWriter::open(&wal_path, 0, 0).unwrap();
+        let request = Request::Increment {
+            key: b"counter".to_vec(),
+        };
+
+        // A complete record can reach stable storage even if the operation
+        // later reports an I/O failure. Simulate that ambiguous outcome.
+        let response = store.mutate_logged(&request, |timestamp| {
+            writer.append(WalRecord {
+                kind: RecordKind::Command,
+                sequence: 1,
+                timestamp_unix_ms: timestamp,
+                transaction_id: 0,
+                payload: encode_request(&request).unwrap(),
+            })?;
+            writer.sync()?;
+            Err(std::io::Error::other("simulated ambiguous sync failure"))
+        });
+
+        assert_eq!(response, Response::Error(ErrorCode::ServiceUnavailable));
+        assert_eq!(store.get(b"counter").unwrap(), None);
+        drop(writer);
+
+        let recovered = recover(&snapshot_path, &wal_path, unix_timestamp_ms().unwrap()).unwrap();
+        assert_eq!(recovered.snapshot.last_sequence, 1);
+        assert_eq!(recovered.snapshot.entries[0].value, b"1");
+    }
 }

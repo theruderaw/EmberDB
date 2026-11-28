@@ -160,4 +160,29 @@ mod tests {
 
         assert_eq!(error.kind(), ErrorKind::InvalidInput);
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn wal_alias_must_not_bypass_exclusive_ownership() {
+        use std::os::unix::fs::symlink;
+
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let wal = first.path().join("wal.log");
+        fs::write(&wal, b"").unwrap();
+
+        let alias = second.path().join("alias.log");
+        symlink(&wal, &alias).unwrap();
+
+        let _owner =
+            acquire_persistence_locks(&first.path().join("snapshot.json"), &wal).unwrap();
+
+        // Both configurations resolve to the same WAL file. A second owner
+        // must be rejected even though its configured directory differs.
+        let result = acquire_persistence_locks(&second.path().join("snapshot.json"), &alias);
+        assert!(
+            result.is_err(),
+            "second owner acquired the same WAL through a symlink"
+        );
+    }
 }
