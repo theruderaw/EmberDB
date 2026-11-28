@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - main
+      - feat/write-ahead-log
   pull_request:
     branches:
       - main
