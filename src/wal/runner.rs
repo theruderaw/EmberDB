@@ -211,15 +211,15 @@ impl Worker {
     fn process(&mut self, jobs: Vec<Job>, mode: WalSyncMode) {
         if self.writer.is_failed() {
             for job in jobs {
-                let _ = job.reply.send(Response::Error(ErrorCode::ServiceUnavailable));
+                let _ = job
+                    .reply
+                    .send(Response::Error(ErrorCode::ServiceUnavailable));
             }
             return;
         }
 
-        let (requests, replies): (Vec<_>, Vec<_>) = jobs
-            .into_iter()
-            .map(|job| (job.request, job.reply))
-            .unzip();
+        let (requests, replies): (Vec<_>, Vec<_>) =
+            jobs.into_iter().map(|job| (job.request, job.reply)).unzip();
         let sync = matches!(mode, WalSyncMode::Always | WalSyncMode::Group);
         let started = Instant::now();
         let mut appended = false;
@@ -233,9 +233,10 @@ impl Worker {
             result
         };
         let responses = if requests.len() == 1 {
-            vec![self.store.mutate_logged(&requests[0], |timestamp| {
-                persist(&[(0, timestamp)])
-            })]
+            vec![
+                self.store
+                    .mutate_logged(&requests[0], |timestamp| persist(&[(0, timestamp)])),
+            ]
         } else {
             self.store.mutate_logged_batch(&requests, persist)
         };
