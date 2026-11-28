@@ -13,6 +13,7 @@ pub struct RecoveryResult {
     pub snapshot: Snapshot,
     pub wal: WalReadResult,
     pub replayed_commands: usize,
+    pub expired_entries_removed: bool,
 }
 
 pub fn recover(
@@ -113,12 +114,14 @@ pub fn recover(
         last_sequence = record.sequence;
     }
 
+    let expired_entries_removed = state.has_expired(recovery_timestamp);
     let snapshot = state.into_snapshot(last_sequence, recovery_timestamp);
 
     Ok(RecoveryResult {
         snapshot,
         wal,
         replayed_commands,
+        expired_entries_removed,
     })
 }
 

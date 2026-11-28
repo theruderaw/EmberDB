@@ -326,18 +326,20 @@ impl Worker {
         if self.writer.is_failed() {
             return Err(io::Error::other("WAL writer requires recovery"));
         }
-        let snapshot = match self.store.snapshot_at_sequence(self.writer.last_sequence()) {
-            Ok(snapshot) => snapshot,
+        let result = self
+            .store
+            .checkpoint_logged(self.writer.last_sequence(), |snapshot| {
+                self.writer.checkpoint(&self.snapshot_path, snapshot)
+            });
+        match result {
+            Ok(count) => {
+                self.dirty_since = None;
+                Ok(count)
+            }
             Err(error) => {
                 self.writer.suspend();
-                return Err(io::Error::other(format!(
-                    "snapshot creation failed: {error:?}"
-                )));
+                Err(error)
             }
-        };
-
-        self.writer.checkpoint(&self.snapshot_path, &snapshot)?;
-        self.dirty_since = None;
-        Ok(snapshot.entries.len())
+        }
     }
 }

@@ -145,6 +145,14 @@ impl ReplayState {
         Ok(())
     }
 
+    pub(crate) fn has_expired(&self, timestamp: u64) -> bool {
+        self.entries.values().any(|entry| {
+            entry
+                .expires_at_unix_ms
+                .is_some_and(|deadline| deadline <= timestamp)
+        })
+    }
+
     pub fn into_snapshot(self, last_sequence: u64, recovery_timestamp: u64) -> Snapshot {
         let entries = self
             .entries

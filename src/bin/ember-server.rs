@@ -145,10 +145,13 @@ fn main() -> io::Result<()> {
     let mut writer = WalWriter::open(&wal_path, last_sequence, recovery.wal.valid_len)?;
     // An older WAL prefix cannot be followed by a new sequence beyond the
     // checkpoint without leaving a gap. Reset it only after saving the snapshot.
-    if recovery
-        .wal
-        .last_sequence()
-        .is_some_and(|sequence| sequence < last_sequence)
+    // A recovery-time expiration must become durable before later edits
+    // can rely on its absence, even if the wall clock moves backwards.
+    if recovery.expired_entries_removed
+        || recovery
+            .wal
+            .last_sequence()
+            .is_some_and(|sequence| sequence < last_sequence)
     {
         writer.checkpoint(&snapshot_path, &recovery.snapshot)?;
     }
