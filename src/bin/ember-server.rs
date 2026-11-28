@@ -1,18 +1,20 @@
 use emberdb::codec::{CodecError, ErrorCode, Response, decode_request, encode_response};
-use emberdb::command::execute;
 use emberdb::config::{AppConfig, ServerConfig};
 use emberdb::connection::ConnectionLimiter;
-use emberdb::persistence::{load_snapshot, save_snapshot};
 use emberdb::protocol::{read_frame, write_frame};
 use emberdb::store::Store;
+use emberdb::wal::lock::acquire_persistence_locks;
+use emberdb::wal::reader::discard_incomplete_tail;
+use emberdb::wal::recovery::recover;
+use emberdb::wal::runner::WalRunner;
+use emberdb::wal::writer::WalWriter;
 
 use std::io::{self, ErrorKind};
 use std::net::{TcpListener, TcpStream};
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
-use std::{fs, thread};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 fn send_response(stream: &mut TcpStream, response: &Response) -> io::Result<()> {
     let payload = encode_response(response).map_err(|error| {
@@ -27,7 +29,7 @@ fn send_response(stream: &mut TcpStream, response: &Response) -> io::Result<()> 
 
 fn handle_client(
     mut stream: TcpStream,
-    store: &Store,
+    wal: &WalRunner,
     config: &ServerConfig,
     shutdown: &AtomicBool,
 ) -> io::Result<()> {
@@ -66,7 +68,7 @@ fn handle_client(
         };
 
         let response = match decode_request(&payload) {
-            Ok(request) => execute(store, request),
+            Ok(request) => wal.execute(request),
 
             Err(CodecError::Malformed) => Response::Error(ErrorCode::BadRequest),
 
@@ -88,25 +90,79 @@ fn handle_client(
 fn main() -> io::Result<()> {
     // Configuration and shared server resources.
     let app_config = AppConfig::load()?;
+    let _persistence_locks = acquire_persistence_locks(
+        &app_config.persistence.snapshot_path,
+        &app_config.persistence.wal.path,
+    )?;
+    println!("Exclusive persistence locks acquired");
+
     let snapshot_path = app_config.persistence.snapshot_path.clone();
+    let wal_path = app_config.persistence.wal.path.clone();
+
+    let recovery_timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(io::Error::other)?
+        .as_millis();
+
+    let recovery_timestamp = u64::try_from(recovery_timestamp).map_err(io::Error::other)?;
+
+    let recovery = recover(&snapshot_path, &wal_path, recovery_timestamp)?;
+
+    let last_sequence = recovery.snapshot.last_sequence;
+
     let store = Arc::new(Store::new());
 
-    match load_snapshot(&snapshot_path)? {
-        Some(snapshot) => {
-            store.restore(&snapshot).map_err(|error| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("snapshot restoration failed {error:?}"),
-                )
-            })?;
+    store
+        .restore_at(&recovery.snapshot, recovery_timestamp)
+        .map_err(|error| {
+            io::Error::new(
+                ErrorKind::InvalidData,
+                format!("recovered data restoration failed: {error:?}"),
+            )
+        })?;
 
-            println!("EmberDB snapshot restored successfully");
-        }
+    println!(
+        "Recovery complete: {} entries, {} replayed commands, last sequence {}",
+        recovery.snapshot.entries.len(),
+        recovery.replayed_commands,
+        last_sequence,
+    );
 
-        None => {
-            println!("No existing snapshot; starting with empty database");
-        }
+    if recovery.wal.has_incomplete_tail() {
+        eprintln!(
+            "Repairing incomplete WAL tail: {} bytes",
+            recovery.wal.incomplete_tail_len,
+        );
+
+        discard_incomplete_tail(&wal_path, &recovery.wal)?;
+
+        println!(
+            "WAL repaired successfully: {} valid bytes retained",
+            recovery.wal.valid_len,
+        );
     }
+
+    let mut writer = WalWriter::open(&wal_path, last_sequence, recovery.wal.valid_len)?;
+    // An older WAL prefix cannot be followed by a new sequence beyond the
+    // checkpoint without leaving a gap. Reset it only after saving the snapshot.
+    // A recovery-time expiration must become durable before later edits
+    // can rely on its absence, even if the wall clock moves backwards.
+    if recovery.expired_entries_removed
+        || recovery
+            .wal
+            .last_sequence()
+            .is_some_and(|sequence| sequence < last_sequence)
+    {
+        writer.checkpoint(&snapshot_path, &recovery.snapshot)?;
+    }
+    let wal = Arc::new(WalRunner::new(
+        store,
+        writer,
+        snapshot_path.clone(),
+        app_config.persistence.wal,
+    )?);
+
+    drop(recovery);
 
     let config = Arc::new(app_config.server);
 
@@ -168,7 +224,7 @@ fn main() -> io::Result<()> {
                 };
 
                 // Clone shared state for the new worker.
-                let store = Arc::clone(&store);
+                let wal = Arc::clone(&wal);
                 let config = Arc::clone(&config);
                 let worker_shutdown = Arc::clone(&shutdown);
 
@@ -177,7 +233,7 @@ fn main() -> io::Result<()> {
                     // Dropping it releases the connection slot.
                     let _permit = permit;
 
-                    if let Err(error) = handle_client(stream, &store, &config, &worker_shutdown) {
+                    if let Err(error) = handle_client(stream, &wal, &config, &worker_shutdown) {
                         eprintln!("Client error: {error}");
                     }
                 }) {
@@ -221,24 +277,13 @@ fn main() -> io::Result<()> {
     if limiter.active() == 0 {
         println!("All client connections closed");
 
-        let snapshot = store
-            .snapshot()
-            .map_err(|error| io::Error::other(format!("snapshot creation failed: {error:?}")))?;
-
-        let parent = snapshot_path
-            .parent()
-            .filter(|path| !path.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-
-        fs::create_dir_all(parent)?;
-
-        save_snapshot(&snapshot_path, &snapshot)?;
+        let entries = wal.checkpoint()?;
 
         println!(
             "Snapshot saved: {} entries to {}",
-            snapshot.entries.len(),
+            entries,
             snapshot_path.display()
-        )
+        );
     } else {
         eprintln!("Exiting with active connections; snapshot skipped to avoid concurrent writes")
     }

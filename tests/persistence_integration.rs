@@ -1,5 +1,8 @@
 #![cfg(unix)]
 
+use emberdb::codec::{Request, encode_request};
+use emberdb::persistence::load_snapshot;
+use emberdb::wal::record::{RecordKind, WalRecord};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -49,8 +52,8 @@ struct TestServer {
 impl TestServer {
     fn spawn(mut command: Command) -> Self {
         let child = command
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
             .spawn()
             .expect("failed to start EmberDB");
 
@@ -186,7 +189,9 @@ QUIT
     let snapshot: serde_json::Value =
         serde_json::from_slice(&fs::read(&snapshot_path).unwrap()).unwrap();
 
-    assert_eq!(snapshot["version"], 1);
+    assert_eq!(snapshot["version"], emberdb::version::SNAPSHOT_VERSION);
+
+    assert_eq!(snapshot["last_sequence"], 7);
     assert!(snapshot["entries"].is_array());
 
     // Ensure the short-lived key expires.
@@ -273,4 +278,323 @@ fn corrupt_snapshot_prevents_server_startup() {
 
     // Startup must not overwrite the damaged snapshot.
     assert_eq!(fs::read(&snapshot_path).unwrap(), b"{ invalid json");
+}
+
+#[test]
+fn wal_recovery_survives_restart_without_duplicate_replay() {
+    let (directory, command, address) = create_server();
+
+    let config = directory.path().join("config.json");
+    let snapshot_path = directory.path().join("snapshot.json");
+    let wal_path = directory.path().join("wal.log");
+
+    let requests = [
+        Request::Set {
+            key: b"counter".to_vec(),
+            value: b"10".to_vec(),
+        },
+        Request::Increment {
+            key: b"counter".to_vec(),
+        },
+    ];
+
+    let mut wal_bytes = Vec::new();
+
+    for (index, request) in requests.iter().enumerate() {
+        let record = WalRecord {
+            kind: RecordKind::Command,
+            sequence: index as u64 + 1,
+            timestamp_unix_ms: 1000 + index as u64,
+            transaction_id: 0,
+            payload: encode_request(request).unwrap(),
+        };
+
+        wal_bytes.extend_from_slice(&record.encode().unwrap());
+    }
+
+    fs::write(&wal_path, &wal_bytes).unwrap();
+
+    // First startup: recover from the WAL alone.
+    let mut server = TestServer::spawn(command);
+    server.wait_until_ready(&address);
+
+    assert_eq!(run_cli(&config, "GET counter\nQUIT\n"), ["VALUE 11"],);
+
+    // Recovery does not alter the valid WAL prefix before checkpointing.
+    assert_eq!(fs::read(&wal_path).unwrap(), wal_bytes);
+    server.shutdown();
+
+    // Graceful shutdown must preserve the recovered sequence.
+    let snapshot = load_snapshot(&snapshot_path).unwrap().unwrap();
+
+    assert_eq!(snapshot.last_sequence, 2);
+    assert_eq!(snapshot.entries.len(), 1);
+    assert_eq!(snapshot.entries[0].key, b"counter");
+    assert_eq!(snapshot.entries[0].value, b"11");
+
+    // The graceful checkpoint compacts the WAL after saving the snapshot.
+    assert_eq!(fs::metadata(&wal_path).unwrap().len(), 0);
+
+    // Second startup: restore the checkpoint without duplicate replay.
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ember-server"));
+
+    configure_process(&mut command, &config);
+
+    let mut restored = TestServer::spawn(command);
+    restored.wait_until_ready(&address);
+
+    assert_eq!(run_cli(&config, "GET counter\nQUIT\n"), ["VALUE 11"],);
+
+    restored.shutdown();
+
+    let snapshot = load_snapshot(&snapshot_path).unwrap().unwrap();
+
+    assert_eq!(snapshot.last_sequence, 2);
+    assert_eq!(snapshot.entries[0].value, b"11");
+}
+
+#[test]
+fn startup_repairs_incomplete_wal_tail() {
+    let (directory, command, address) = create_server();
+
+    let config = directory.path().join("config.json");
+    let wal_path = directory.path().join("wal.log");
+
+    let complete = WalRecord {
+        kind: RecordKind::Command,
+        sequence: 1,
+        timestamp_unix_ms: 1000,
+        transaction_id: 0,
+        payload: encode_request(&Request::Set {
+            key: b"counter".to_vec(),
+            value: b"10".to_vec(),
+        })
+        .unwrap(),
+    }
+    .encode()
+    .unwrap();
+
+    let incomplete = WalRecord {
+        kind: RecordKind::Command,
+        sequence: 2,
+        timestamp_unix_ms: 2000,
+        transaction_id: 0,
+        payload: encode_request(&Request::Increment {
+            key: b"counter".to_vec(),
+        })
+        .unwrap(),
+    }
+    .encode()
+    .unwrap();
+
+    let mut bytes = complete.clone();
+    bytes.extend_from_slice(&incomplete[..20]);
+    fs::write(&wal_path, bytes).unwrap();
+
+    let mut server = TestServer::spawn(command);
+    server.wait_until_ready(&address);
+
+    // The incomplete increment must not be applied.
+    assert_eq!(run_cli(&config, "GET counter\nQUIT\n"), ["VALUE 10"]);
+
+    // Repair must finish before accepting connections.
+    assert_eq!(fs::read(&wal_path).unwrap(), complete);
+
+    server.shutdown();
+
+    let snapshot = load_snapshot(&directory.path().join("snapshot.json"))
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(snapshot.last_sequence, 1);
+}
+
+#[test]
+fn acknowledged_mutations_survive_process_kill() {
+    let (directory, command, address) = create_server();
+    let config = directory.path().join("config.json");
+    let snapshot_path = directory.path().join("snapshot.json");
+    let wal_path = directory.path().join("wal.log");
+
+    let mut server = TestServer::spawn(command);
+    server.wait_until_ready(&address);
+
+    assert_eq!(
+        run_cli(&config, "SET counter 10\nINCR counter\nGET counter\nQUIT\n"),
+        ["OK", "INTEGER 11", "VALUE 11"],
+    );
+    let records = emberdb::wal::reader::read_wal(&wal_path).unwrap().records;
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[1].sequence, 2);
+
+    server.child.kill().unwrap();
+    assert!(!server.child.wait().unwrap().success());
+    assert!(!snapshot_path.exists());
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ember-server"));
+    configure_process(&mut command, &config);
+    let mut restored = TestServer::spawn(command);
+    restored.wait_until_ready(&address);
+
+    assert_eq!(
+        run_cli(&config, "GET counter\nINCR counter\nQUIT\n"),
+        ["VALUE 11", "INTEGER 12"],
+    );
+    restored.shutdown();
+
+    let snapshot = load_snapshot(&snapshot_path).unwrap().unwrap();
+    assert_eq!(snapshot.last_sequence, 3);
+    assert_eq!(snapshot.entries[0].value, b"12");
+}
+
+#[test]
+fn rejected_mutations_do_not_enter_wal() {
+    let (directory, command, address) = create_server();
+    let config = directory.path().join("config.json");
+    let wal_path = directory.path().join("wal.log");
+
+    let mut server = TestServer::spawn(command);
+    server.wait_until_ready(&address);
+
+    let responses = run_cli(
+        &config,
+        "SET counter invalid\nINCR counter\nGET counter\nQUIT\n",
+    );
+    assert_eq!(responses.len(), 3);
+    assert_eq!(responses[0], "OK");
+    assert!(responses[1].contains("400"));
+    assert_eq!(responses[2], "VALUE invalid");
+
+    let records = emberdb::wal::reader::read_wal(&wal_path).unwrap().records;
+    assert_eq!(records.len(), 1);
+    server.shutdown();
+}
+
+#[test]
+fn automatic_checkpoint_retains_sequence_across_crash() {
+    let (directory, command, address) = create_server();
+    let config = directory.path().join("config.json");
+    let snapshot_path = directory.path().join("snapshot.json");
+    let wal_path = directory.path().join("wal.log");
+
+    let mut server = TestServer::spawn(command);
+    server.wait_until_ready(&address);
+
+    let value = "x".repeat(emberdb::config::WAL_CHECKPOINT_THRESHOLD_BYTES as usize);
+    assert_eq!(
+        run_cli(&config, &format!("SET large {value}\nQUIT\n")),
+        ["OK"]
+    );
+
+    let snapshot = load_snapshot(&snapshot_path).unwrap().unwrap();
+    assert_eq!(snapshot.last_sequence, 1);
+    assert_eq!(fs::metadata(&wal_path).unwrap().len(), 0);
+
+    assert_eq!(run_cli(&config, "INCR counter\nQUIT\n"), ["INTEGER 1"]);
+    let records = emberdb::wal::reader::read_wal(&wal_path).unwrap().records;
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].sequence, 2);
+
+    server.child.kill().unwrap();
+    assert!(!server.child.wait().unwrap().success());
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ember-server"));
+    configure_process(&mut command, &config);
+    let mut restored = TestServer::spawn(command);
+    restored.wait_until_ready(&address);
+
+    assert_eq!(
+        run_cli(&config, "EXISTS large\nGET counter\nQUIT\n"),
+        ["INTEGER 1", "VALUE 1"]
+    );
+    restored.shutdown();
+
+    let snapshot = load_snapshot(&snapshot_path).unwrap().unwrap();
+    assert_eq!(snapshot.last_sequence, 2);
+    assert_eq!(fs::metadata(&wal_path).unwrap().len(), 0);
+}
+
+fn set_sync_mode(config_path: &Path, mode: &str) {
+    let mut config: serde_json::Value =
+        serde_json::from_slice(&fs::read(config_path).unwrap()).unwrap();
+    config["persistence"]["wal"] = serde_json::json!({
+        "sync_mode": mode,
+        "sync_interval_ms": 25,
+        "group_commit": {
+            "max_batch_size": 8,
+            "max_wait_ms": 10
+        }
+    });
+    fs::write(config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+}
+
+#[test]
+fn group_mode_recovers_concurrent_counter_updates() {
+    let (directory, command, address) = create_server();
+    let config = directory.path().join("config.json");
+    let wal_path = directory.path().join("wal.log");
+    set_sync_mode(&config, "group");
+
+    let mut server = TestServer::spawn(command);
+    server.wait_until_ready(&address);
+
+    let mut results = thread::scope(|scope| {
+        let handles: Vec<_> = (0..8)
+            .map(|_| scope.spawn(|| run_cli(&config, "INCR counter\nQUIT\n")))
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| {
+                handle.join().unwrap()[0]
+                    .strip_prefix("INTEGER ")
+                    .unwrap()
+                    .parse::<i64>()
+                    .unwrap()
+            })
+            .collect::<Vec<_>>()
+    });
+    results.sort_unstable();
+    assert_eq!(results, (1..=8).collect::<Vec<_>>());
+
+    let records = emberdb::wal::reader::read_wal(&wal_path).unwrap().records;
+    assert_eq!(records.len(), 8);
+    assert_eq!(records.last().unwrap().sequence, 8);
+
+    server.child.kill().unwrap();
+    assert!(!server.child.wait().unwrap().success());
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ember-server"));
+    configure_process(&mut command, &config);
+    let mut restored = TestServer::spawn(command);
+    restored.wait_until_ready(&address);
+    assert_eq!(run_cli(&config, "GET counter\nQUIT\n"), ["VALUE 8"]);
+    restored.shutdown();
+}
+
+#[test]
+fn periodic_and_os_modes_checkpoint_on_graceful_shutdown() {
+    for mode in ["periodic", "os"] {
+        let (directory, command, address) = create_server();
+        let config = directory.path().join("config.json");
+        let snapshot_path = directory.path().join("snapshot.json");
+        let wal_path = directory.path().join("wal.log");
+        set_sync_mode(&config, mode);
+
+        let mut server = TestServer::spawn(command);
+        server.wait_until_ready(&address);
+        assert_eq!(
+            run_cli(&config, "SET counter 10\nINCR counter\nQUIT\n"),
+            ["OK", "INTEGER 11"]
+        );
+
+        thread::sleep(Duration::from_millis(60));
+        let records = emberdb::wal::reader::read_wal(&wal_path).unwrap().records;
+        assert_eq!(records.len(), 2);
+        server.shutdown();
+
+        let snapshot = load_snapshot(&snapshot_path).unwrap().unwrap();
+        assert_eq!(snapshot.last_sequence, 2);
+        assert_eq!(snapshot.entries[0].value, b"11");
+        assert_eq!(fs::metadata(&wal_path).unwrap().len(), 0);
+    }
 }

@@ -2,8 +2,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::RwLock;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::codec::{ErrorCode, Request, Response};
 use crate::persistence::{SNAPSHOT_VERSION, Snapshot, SnapshotEntry};
 
 #[derive(Debug)]
@@ -25,7 +26,7 @@ pub enum RestoreError {
 #[derive(Debug, Clone)]
 struct Entry {
     value: Vec<u8>,
-    expires_at: Option<Instant>,
+    expires_at: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,10 +41,19 @@ pub struct Store {
     entries: RwLock<HashMap<Vec<u8>, Entry>>,
 }
 
+/// Absolute time shared by live execution, snapshots and WAL replay.
+pub fn unix_timestamp_ms() -> Result<u64, StoreError> {
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| StoreError::InvalidExpiration)?
+        .as_millis();
+    u64::try_from(millis).map_err(|_| StoreError::InvalidExpiration)
+}
+
 impl Entry {
-    fn is_expired(&self) -> bool {
+    fn is_expired_at(&self, timestamp: u64) -> bool {
         self.expires_at
-            .is_some_and(|deadline| Instant::now() >= deadline)
+            .is_some_and(|deadline| timestamp >= deadline)
     }
 }
 
@@ -65,19 +75,20 @@ impl Store {
     }
 
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
-        let mut entries = self.entries.write().map_err(|_| StoreError::LockPoisoned)?;
+        let entries = self.entries.read().map_err(|_| StoreError::LockPoisoned)?;
+        let timestamp = unix_timestamp_ms()?;
 
-        if entries.get(key).is_some_and(|entry| entry.is_expired()) {
-            entries.remove(key);
-            return Ok(None);
-        }
-        Ok(entries.get(key).map(|entry| entry.value.clone()))
+        // Reads must not introduce unlogged changes to replayable state.
+        Ok(entries
+            .get(key)
+            .filter(|entry| !entry.is_expired_at(timestamp))
+            .map(|entry| entry.value.clone()))
     }
 
     pub fn ttl(&self, key: &[u8]) -> Result<Ttl, StoreError> {
-        let mut entries = self.entries.write().map_err(|_| StoreError::LockPoisoned)?;
+        let entries = self.entries.read().map_err(|_| StoreError::LockPoisoned)?;
 
-        let now = Instant::now();
+        let now = unix_timestamp_ms()?;
 
         let Some(entry) = entries.get(key) else {
             return Ok(Ttl::Missing);
@@ -88,39 +99,38 @@ impl Store {
         match expires_at {
             None => Ok(Ttl::Persistent),
 
-            Some(deadline) if deadline <= now => {
-                entries.remove(key);
-                Ok(Ttl::Missing)
-            }
+            Some(deadline) if deadline <= now => Ok(Ttl::Missing),
 
-            Some(deadline) => Ok(Ttl::ExpiresIn(deadline.duration_since(now))),
+            Some(deadline) => Ok(Ttl::ExpiresIn(Duration::from_millis(deadline - now))),
         }
     }
 
     pub fn delete(&self, key: &[u8]) -> Result<bool, StoreError> {
         let mut entries = self.entries.write().map_err(|_| StoreError::LockPoisoned)?;
-        Ok(entries.remove(key).is_some_and(|entry| !entry.is_expired()))
+        let timestamp = unix_timestamp_ms()?;
+        Ok(entries
+            .remove(key)
+            .is_some_and(|entry| !entry.is_expired_at(timestamp)))
     }
 
     pub fn exists(&self, key: &[u8]) -> Result<bool, StoreError> {
-        let mut entries = self.entries.write().map_err(|_| StoreError::LockPoisoned)?;
+        let entries = self.entries.read().map_err(|_| StoreError::LockPoisoned)?;
+        let timestamp = unix_timestamp_ms()?;
 
-        if entries.get(key).is_some_and(|entry| entry.is_expired()) {
-            entries.remove(key);
-            return Ok(false);
-        }
-
-        Ok(entries.contains_key(key))
+        Ok(entries
+            .get(key)
+            .is_some_and(|entry| !entry.is_expired_at(timestamp)))
     }
 
     pub fn expire(&self, key: &[u8], ttl: Duration) -> Result<bool, StoreError> {
         let mut entries = self.entries.write().map_err(|_| StoreError::LockPoisoned)?;
 
+        let timestamp = unix_timestamp_ms()?;
         let Some(entry) = entries.get_mut(key) else {
             return Ok(false);
         };
 
-        if entry.is_expired() {
+        if entry.is_expired_at(timestamp) {
             entries.remove(key);
             return Ok(false);
         }
@@ -130,8 +140,10 @@ impl Store {
             return Ok(true);
         }
 
-        let deadline = Instant::now()
-            .checked_add(ttl)
+        let duration_ms =
+            u64::try_from(ttl.as_millis()).map_err(|_| StoreError::InvalidExpiration)?;
+        let deadline = timestamp
+            .checked_add(duration_ms)
             .ok_or(StoreError::InvalidExpiration)?;
         entry.expires_at = Some(deadline);
         Ok(true)
@@ -145,37 +157,195 @@ impl Store {
         self.change_by(key, -1)
     }
 
+    /// Validate and stage a mutation under the store lock. The persistence
+    /// callback receives the exact execution timestamp before publication.
+    pub(crate) fn mutate_logged(
+        &self,
+        request: &Request,
+        persist: impl FnOnce(u64) -> std::io::Result<()>,
+    ) -> Response {
+        self.mutate_logged_batch(std::slice::from_ref(request), |records| {
+            persist(records[0].1)
+        })
+        .pop()
+        .expect("one request must produce one response")
+    }
+
+    /// Stage independent edits in sequence, using earlier staged values when
+    /// validating later requests. No edit is published before persistence.
+    pub(crate) fn mutate_logged_batch(
+        &self,
+        requests: &[Request],
+        persist: impl FnOnce(&[(usize, u64)]) -> std::io::Result<()>,
+    ) -> Vec<Response> {
+        let Ok(mut entries) = self.entries.write() else {
+            return vec![Response::Error(ErrorCode::InternalServerError); requests.len()];
+        };
+        let mut staged: HashMap<&[u8], Option<Entry>> = HashMap::new();
+        let mut recorded = Vec::with_capacity(requests.len());
+        let mut responses = Vec::with_capacity(requests.len());
+
+        for (index, request) in requests.iter().enumerate() {
+            let Ok(timestamp) = unix_timestamp_ms() else {
+                responses.push(Response::Error(ErrorCode::InternalServerError));
+                continue;
+            };
+            let key = match request {
+                Request::Set { key, .. }
+                | Request::Delete { key }
+                | Request::Expire { key, .. }
+                | Request::Increment { key }
+                | Request::Decrement { key } => key.as_slice(),
+                _ => {
+                    responses.push(Response::Error(ErrorCode::InternalServerError));
+                    continue;
+                }
+            };
+            let current = match staged.get(key) {
+                Some(entry) => entry.as_ref(),
+                None => entries.get(key),
+            }
+            .filter(|entry| !entry.is_expired_at(timestamp));
+
+            match Self::prepare_mutation(request, current, timestamp) {
+                Ok((replacement, response)) => {
+                    staged.insert(key, replacement);
+                    recorded.push((index, timestamp));
+                    responses.push(response);
+                }
+                Err(response) => responses.push(response),
+            }
+        }
+
+        if recorded.is_empty() {
+            return responses;
+        }
+        if let Err(error) = persist(&recorded) {
+            eprintln!("WAL mutation persistence failed: {error}");
+            for (index, _) in recorded {
+                responses[index] = Response::Error(ErrorCode::ServiceUnavailable);
+            }
+            return responses;
+        }
+
+        for (key, replacement) in staged {
+            match replacement {
+                Some(entry) => {
+                    entries.insert(key.to_vec(), entry);
+                }
+                None => {
+                    entries.remove(key);
+                }
+            }
+        }
+        responses
+    }
+
+    fn prepare_mutation(
+        request: &Request,
+        current: Option<&Entry>,
+        timestamp: u64,
+    ) -> Result<(Option<Entry>, Response), Response> {
+        match request {
+            Request::Set { value, .. } => Ok((
+                Some(Entry {
+                    value: value.clone(),
+                    expires_at: None,
+                }),
+                Response::Ok,
+            )),
+            Request::Delete { .. } => Ok((None, Response::Integer(i64::from(current.is_some())))),
+            Request::Expire { seconds, .. } => match current {
+                None => Ok((None, Response::Integer(0))),
+                Some(_) if *seconds <= 0 => Ok((None, Response::Integer(1))),
+                Some(entry) => {
+                    let deadline = (*seconds as u64)
+                        .checked_mul(1000)
+                        .and_then(|duration| timestamp.checked_add(duration))
+                        .ok_or(Response::Error(ErrorCode::BadRequest))?;
+                    Ok((
+                        Some(Entry {
+                            value: entry.value.clone(),
+                            expires_at: Some(deadline),
+                        }),
+                        Response::Integer(1),
+                    ))
+                }
+            },
+            Request::Increment { .. } | Request::Decrement { .. } => {
+                let (number, expires_at) = match current {
+                    Some(entry) => {
+                        let text = std::str::from_utf8(&entry.value)
+                            .map_err(|_| Response::Error(ErrorCode::BadRequest))?;
+                        let number = text
+                            .parse::<i64>()
+                            .map_err(|_| Response::Error(ErrorCode::BadRequest))?;
+                        (number, entry.expires_at)
+                    }
+                    None => (0, None),
+                };
+                let delta = if matches!(request, Request::Increment { .. }) {
+                    1
+                } else {
+                    -1
+                };
+                let next = number
+                    .checked_add(delta)
+                    .ok_or(Response::Error(ErrorCode::BadRequest))?;
+                Ok((
+                    Some(Entry {
+                        value: next.to_string().into_bytes(),
+                        expires_at,
+                    }),
+                    Response::Integer(next),
+                ))
+            }
+            _ => Err(Response::Error(ErrorCode::InternalServerError)),
+        }
+    }
+
     pub fn snapshot(&self) -> Result<Snapshot, StoreError> {
+        self.snapshot_at_sequence(0)
+    }
+
+    pub fn snapshot_at_sequence(&self, last_sequence: u64) -> Result<Snapshot, StoreError> {
         let entries = self.entries.read().map_err(|_| StoreError::LockPoisoned)?;
 
-        let now = Instant::now();
-        let wall_now = SystemTime::now();
+        let timestamp = unix_timestamp_ms()?;
+        Ok(Self::snapshot_entries(&entries, last_sequence, timestamp))
+    }
 
+    /// A durable checkpoint can prune expired values from replayable state.
+    /// Use the same timestamp for the persisted snapshot and live state.
+    pub(crate) fn checkpoint_logged(
+        &self,
+        last_sequence: u64,
+        persist: impl FnOnce(&Snapshot) -> std::io::Result<()>,
+    ) -> std::io::Result<usize> {
+        let mut entries = self
+            .entries
+            .write()
+            .map_err(|_| std::io::Error::other("store lock poisoned"))?;
+        let timestamp = unix_timestamp_ms()
+            .map_err(|error| std::io::Error::other(format!("invalid clock: {error:?}")))?;
+        let snapshot = Self::snapshot_entries(&entries, last_sequence, timestamp);
+        persist(&snapshot)?;
+        entries.retain(|_, entry| !entry.is_expired_at(timestamp));
+        Ok(snapshot.entries.len())
+    }
+
+    fn snapshot_entries(
+        entries: &HashMap<Vec<u8>, Entry>,
+        last_sequence: u64,
+        timestamp: u64,
+    ) -> Snapshot {
         let mut snapshot_entries = Vec::with_capacity(entries.len());
 
         for (key, entry) in entries.iter() {
-            let expires_at_unix_ms = match entry.expires_at {
-                None => None,
-
-                Some(deadline) => {
-                    if deadline <= now {
-                        continue;
-                    }
-
-                    let remaining = deadline.duration_since(now);
-
-                    let absolute = wall_now
-                        .checked_add(remaining)
-                        .ok_or(StoreError::InvalidExpiration)?;
-
-                    let milliseconds = absolute
-                        .duration_since(UNIX_EPOCH)
-                        .map_err(|_| StoreError::InvalidExpiration)?
-                        .as_millis();
-
-                    Some(u64::try_from(milliseconds).map_err(|_| StoreError::InvalidExpiration)?)
-                }
-            };
+            if entry.is_expired_at(timestamp) {
+                continue;
+            }
+            let expires_at_unix_ms = entry.expires_at;
 
             snapshot_entries.push(SnapshotEntry {
                 key: key.clone(),
@@ -184,27 +354,25 @@ impl Store {
             });
         }
 
-        Ok(Snapshot {
+        Snapshot {
             version: SNAPSHOT_VERSION,
+            last_sequence,
             entries: snapshot_entries,
-        })
+        }
     }
 
     pub fn restore(&self, snapshot: &Snapshot) -> Result<(), RestoreError> {
+        let timestamp = unix_timestamp_ms().map_err(|_| RestoreError::InvalidExpiration)?;
+        self.restore_at(snapshot, timestamp)
+    }
+
+    pub fn restore_at(&self, snapshot: &Snapshot, timestamp: u64) -> Result<(), RestoreError> {
         // 1. Check snapshot compatibility.
         if snapshot.version != SNAPSHOT_VERSION {
             return Err(RestoreError::UnsupportedVersion(snapshot.version));
         }
 
-        // 2. Capture the current wall-clock and monotonic times.
-        let now_unix_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| RestoreError::InvalidExpiration)?
-            .as_millis();
-
-        let now = Instant::now();
-
-        // 3. Build the replacement database independently.
+        // 2. Build the replacement database independently.
         let mut restored = HashMap::with_capacity(snapshot.entries.len());
         let mut seen = HashSet::with_capacity(snapshot.entries.len());
 
@@ -213,22 +381,10 @@ impl Store {
                 return Err(RestoreError::DuplicateKey);
             }
 
-            let expires_at = match item.expires_at_unix_ms {
-                None => None,
-                Some(timestamp) if u128::from(timestamp) <= now_unix_ms => {
-                    continue;
-                }
-                Some(timestamp) => {
-                    let remaining_ms = u64::try_from(u128::from(timestamp) - now_unix_ms)
-                        .map_err(|_| RestoreError::InvalidExpiration)?;
-
-                    let deadline = now
-                        .checked_add(Duration::from_millis(remaining_ms))
-                        .ok_or(RestoreError::InvalidExpiration)?;
-
-                    Some(deadline)
-                }
-            };
+            let expires_at = item.expires_at_unix_ms;
+            if expires_at.is_some_and(|deadline| deadline <= timestamp) {
+                continue;
+            }
 
             restored.insert(
                 item.key.clone(),
@@ -252,7 +408,11 @@ impl Store {
     fn change_by(&self, key: &[u8], delta: i64) -> Result<i64, StoreError> {
         let mut entries = self.entries.write().map_err(|_| StoreError::LockPoisoned)?;
 
-        let (current, expires_at) = match entries.get(key).filter(|entry| !entry.is_expired()) {
+        let timestamp = unix_timestamp_ms()?;
+        let (current, expires_at) = match entries
+            .get(key)
+            .filter(|entry| !entry.is_expired_at(timestamp))
+        {
             Some(entry) => {
                 let text =
                     std::str::from_utf8(&entry.value).map_err(|_| StoreError::InvalidInteger)?;
@@ -349,7 +509,7 @@ mod tests {
                 b"expired".to_vec(),
                 Entry {
                     value: b"old".to_vec(),
-                    expires_at: Some(Instant::now() - Duration::from_secs(1)),
+                    expires_at: Some(unix_timestamp_ms().unwrap() - 1000),
                 },
             );
 
@@ -357,7 +517,7 @@ mod tests {
                 b"active".to_vec(),
                 Entry {
                     value: b"new".to_vec(),
-                    expires_at: Some(Instant::now() + Duration::from_secs(60)),
+                    expires_at: Some(unix_timestamp_ms().unwrap() + 60_000),
                 },
             );
         }
@@ -367,7 +527,7 @@ mod tests {
         assert_eq!(store.get(b"active").unwrap(), Some(b"new".to_vec()));
         let entries = store.entries.read().unwrap();
 
-        assert!(!entries.contains_key(b"expired".as_slice()));
+        assert!(entries.contains_key(b"expired".as_slice()));
         assert!(entries.contains_key(b"active".as_slice()));
     }
 
@@ -409,7 +569,7 @@ mod tests {
                 b"expired".to_vec(),
                 Entry {
                     value: b"old".to_vec(),
-                    expires_at: Some(Instant::now() - Duration::from_secs(1)),
+                    expires_at: Some(unix_timestamp_ms().unwrap() - 1000),
                 },
             );
         }
@@ -426,7 +586,7 @@ mod tests {
     }
 
     #[test]
-    fn exists_removes_expired_entries() {
+    fn exists_hides_expired_entries_without_unlogged_removal() {
         let store = Store::new();
 
         store.set(b"temporary".to_vec(), b"data".to_vec()).unwrap();
@@ -436,7 +596,7 @@ mod tests {
         assert!(store.expire(b"temporary", Duration::ZERO).unwrap());
         assert!(!store.exists(b"temporary").unwrap());
 
-        // Insert an already-expired entry to test lazy cleanup.
+        // Insert an already-expired entry to test logical expiration.
         {
             let mut entries = store.entries.write().unwrap();
 
@@ -444,16 +604,16 @@ mod tests {
                 b"stale".to_vec(),
                 Entry {
                     value: b"old".to_vec(),
-                    expires_at: Some(Instant::now() - Duration::from_secs(1)),
+                    expires_at: Some(unix_timestamp_ms().unwrap() - 1000),
                 },
             );
         }
 
         assert!(!store.exists(b"stale").unwrap());
 
-        // EXISTS must have physically removed the expired entry.
+        // EXISTS must not physically remove a replayable entry.
         let entries = store.entries.read().unwrap();
-        assert!(!entries.contains_key(b"stale".as_slice()));
+        assert!(entries.contains_key(b"stale".as_slice()));
     }
 
     #[test]
@@ -486,7 +646,7 @@ mod tests {
     }
 
     #[test]
-    fn ttl_removes_expired_entries() {
+    fn ttl_hides_expired_entries_without_unlogged_removal() {
         let store = Store::new();
 
         // Insert an entry that expired one second ago.
@@ -497,7 +657,7 @@ mod tests {
                 b"expired".to_vec(),
                 Entry {
                     value: b"old".to_vec(),
-                    expires_at: Some(Instant::now() - Duration::from_secs(1)),
+                    expires_at: Some(unix_timestamp_ms().unwrap() - 1000),
                 },
             );
         }
@@ -505,10 +665,10 @@ mod tests {
         // An expired key must behave like a missing key.
         assert_eq!(store.ttl(b"expired").unwrap(), Ttl::Missing);
 
-        // Verify that TTL also cleaned up the HashMap.
+        // TTL must not introduce an unlogged state change.
         let entries = store.entries.read().unwrap();
 
-        assert!(!entries.contains_key(b"expired".as_slice()));
+        assert!(entries.contains_key(b"expired".as_slice()));
     }
 
     #[test]
@@ -523,7 +683,7 @@ mod tests {
                 b"stale".to_vec(),
                 Entry {
                     value: b"old".to_vec(),
-                    expires_at: Some(Instant::now() - Duration::from_secs(1)),
+                    expires_at: Some(unix_timestamp_ms().unwrap() - 1000),
                 },
             );
         }
@@ -622,7 +782,7 @@ mod tests {
                 b"stale".to_vec(),
                 Entry {
                     value: b"old".to_vec(),
-                    expires_at: Some(Instant::now() - Duration::from_secs(1)),
+                    expires_at: Some(unix_timestamp_ms().unwrap() - 1000),
                 },
             );
         }
@@ -674,6 +834,8 @@ mod tests {
                 value: b"hello".to_vec(),
                 expires_at_unix_ms: Some(u64::try_from(expires_at).unwrap()),
             }],
+
+            last_sequence: 0,
         };
 
         store.restore(&snapshot).unwrap();
@@ -709,6 +871,7 @@ mod tests {
                     expires_at_unix_ms: None,
                 },
             ],
+            last_sequence: 0,
         };
 
         assert_eq!(store.restore(&snapshot), Err(RestoreError::DuplicateKey));
@@ -738,6 +901,7 @@ mod tests {
                     expires_at_unix_ms: Some(1),
                 },
             ],
+            last_sequence: 0,
         };
 
         store.restore(&snapshot).unwrap();
@@ -750,5 +914,272 @@ mod tests {
 
         // Expired entries are skipped.
         assert_eq!(store.get(b"expired").unwrap(), None);
+    }
+    #[test]
+    fn snapshot_captures_wal_sequence() {
+        let store = Store::new();
+
+        store.set(b"counter".to_vec(), b"100".to_vec()).unwrap();
+
+        let snapshot = store.snapshot_at_sequence(42).unwrap();
+
+        assert_eq!(snapshot.version, SNAPSHOT_VERSION);
+        assert_eq!(snapshot.last_sequence, 42);
+        assert_eq!(snapshot.entries.len(), 1);
+    }
+
+    #[test]
+    fn logged_mutation_uses_the_persisted_timestamp() {
+        let store = Store::new();
+        store.set(b"key".to_vec(), b"value".to_vec()).unwrap();
+        let mut recorded = None;
+        let response = store.mutate_logged(
+            &Request::Expire {
+                key: b"key".to_vec(),
+                seconds: 60,
+            },
+            |timestamp| {
+                recorded = Some(timestamp);
+                Ok(())
+            },
+        );
+
+        assert_eq!(response, Response::Integer(1));
+        let snapshot = store.snapshot().unwrap();
+        assert_eq!(
+            snapshot.entries[0].expires_at_unix_ms,
+            Some(recorded.unwrap() + 60_000)
+        );
+    }
+
+    #[test]
+    fn failed_persistence_does_not_publish_mutation() {
+        let store = Store::new();
+        store.set(b"key".to_vec(), b"10".to_vec()).unwrap();
+
+        let response = store.mutate_logged(
+            &Request::Increment {
+                key: b"key".to_vec(),
+            },
+            |_| Err(std::io::Error::other("simulated WAL failure")),
+        );
+
+        assert_eq!(response, Response::Error(ErrorCode::ServiceUnavailable));
+        assert_eq!(store.get(b"key").unwrap(), Some(b"10".to_vec()));
+    }
+
+    #[test]
+    fn invalid_mutation_does_not_call_persistence() {
+        let store = Store::new();
+        store.set(b"key".to_vec(), b"invalid".to_vec()).unwrap();
+
+        let response = store.mutate_logged(
+            &Request::Increment {
+                key: b"key".to_vec(),
+            },
+            |_| panic!("invalid mutation must not enter WAL"),
+        );
+
+        assert_eq!(response, Response::Error(ErrorCode::BadRequest));
+        assert_eq!(store.get(b"key").unwrap(), Some(b"invalid".to_vec()));
+    }
+
+    #[test]
+    fn grouped_mutations_validate_against_staged_state() {
+        let store = Store::new();
+        let requests = [
+            Request::Set {
+                key: b"counter".to_vec(),
+                value: b"10".to_vec(),
+            },
+            Request::Increment {
+                key: b"counter".to_vec(),
+            },
+            Request::Expire {
+                key: b"counter".to_vec(),
+                seconds: i64::MAX,
+            },
+            Request::Increment {
+                key: b"counter".to_vec(),
+            },
+        ];
+        let responses = store.mutate_logged_batch(&requests, |records| {
+            let indexes: Vec<_> = records.iter().map(|(index, _)| *index).collect();
+            assert_eq!(indexes, [0, 1, 3]);
+            Ok(())
+        });
+
+        assert_eq!(
+            responses,
+            [
+                Response::Ok,
+                Response::Integer(11),
+                Response::Error(ErrorCode::BadRequest),
+                Response::Integer(12),
+            ]
+        );
+        assert_eq!(store.get(b"counter").unwrap(), Some(b"12".to_vec()));
+    }
+
+    #[test]
+    fn failed_group_persistence_discards_all_staged_edits() {
+        let store = Store::new();
+        store.set(b"counter".to_vec(), b"10".to_vec()).unwrap();
+        let requests = [
+            Request::Increment {
+                key: b"counter".to_vec(),
+            },
+            Request::Increment {
+                key: b"counter".to_vec(),
+            },
+        ];
+
+        let responses = store.mutate_logged_batch(&requests, |_| {
+            Err(std::io::Error::other("simulated group sync failure"))
+        });
+
+        assert_eq!(
+            responses,
+            [
+                Response::Error(ErrorCode::ServiceUnavailable),
+                Response::Error(ErrorCode::ServiceUnavailable),
+            ]
+        );
+        assert_eq!(store.get(b"counter").unwrap(), Some(b"10".to_vec()));
+    }
+
+    #[test]
+    fn read_expiration_must_not_diverge_from_replay_after_clock_rollback() {
+        use crate::codec::encode_request;
+        use crate::wal::replay::ReplayState;
+
+        // Simulate a forward clock observation by GET, followed by a mutation
+        // whose authoritative timestamp is earlier than that observation.
+        // No system clock changes or sleeps are required.
+        let observed = unix_timestamp_ms().unwrap();
+        let deadline = observed - 1000;
+        let edit_timestamp = deadline - 1;
+        let snapshot = Snapshot {
+            version: SNAPSHOT_VERSION,
+            last_sequence: 0,
+            entries: vec![SnapshotEntry {
+                key: b"counter".to_vec(),
+                value: b"10".to_vec(),
+                expires_at_unix_ms: Some(deadline),
+            }],
+        };
+
+        let store = Store::new();
+        store.restore_at(&snapshot, edit_timestamp).unwrap();
+        assert_eq!(store.get(b"counter").unwrap(), None);
+
+        let request = Request::Increment {
+            key: b"counter".to_vec(),
+        };
+        let entries = store.entries.read().unwrap();
+        let current = entries
+            .get(b"counter".as_slice())
+            .filter(|entry| !entry.is_expired_at(edit_timestamp));
+        let (_, live_response) =
+            Store::prepare_mutation(&request, current, edit_timestamp).unwrap();
+
+        let mut replay = ReplayState::from_snapshot(snapshot).unwrap();
+        replay
+            .apply(&encode_request(&request).unwrap(), edit_timestamp)
+            .unwrap();
+        let recovered = replay.into_snapshot(1, edit_timestamp);
+        let replayed_value = std::str::from_utf8(&recovered.entries[0].value)
+            .unwrap()
+            .parse::<i64>()
+            .unwrap();
+
+        assert_eq!(live_response, Response::Integer(replayed_value));
+    }
+
+    #[test]
+    fn failed_acknowledgement_does_not_guarantee_wal_rollback() {
+        use crate::codec::encode_request;
+        use crate::wal::record::{RecordKind, WalRecord};
+        use crate::wal::recovery::recover;
+        use crate::wal::writer::WalWriter;
+
+        let directory = tempfile::tempdir().unwrap();
+        let wal_path = directory.path().join("wal.log");
+        let snapshot_path = directory.path().join("snapshot.json");
+        let store = Store::new();
+        let mut writer = WalWriter::open(&wal_path, 0, 0).unwrap();
+        let request = Request::Increment {
+            key: b"counter".to_vec(),
+        };
+
+        // A complete record can reach stable storage even if the operation
+        // later reports an I/O failure. Simulate that ambiguous outcome.
+        let response = store.mutate_logged(&request, |timestamp| {
+            writer.append(WalRecord {
+                kind: RecordKind::Command,
+                sequence: 1,
+                timestamp_unix_ms: timestamp,
+                transaction_id: 0,
+                payload: encode_request(&request).unwrap(),
+            })?;
+            writer.sync()?;
+            Err(std::io::Error::other("simulated ambiguous sync failure"))
+        });
+
+        assert_eq!(response, Response::Error(ErrorCode::ServiceUnavailable));
+        assert_eq!(store.get(b"counter").unwrap(), None);
+        drop(writer);
+
+        let recovered = recover(&snapshot_path, &wal_path, unix_timestamp_ms().unwrap()).unwrap();
+        assert_eq!(recovered.snapshot.last_sequence, 1);
+        assert_eq!(recovered.snapshot.entries[0].value, b"1");
+    }
+
+    #[test]
+    fn durable_checkpoint_prunes_the_same_entries_from_live_state() {
+        let store = Store::new();
+        let observed = unix_timestamp_ms().unwrap();
+        let snapshot = Snapshot {
+            version: SNAPSHOT_VERSION,
+            last_sequence: 0,
+            entries: vec![SnapshotEntry {
+                key: b"expired".to_vec(),
+                value: b"10".to_vec(),
+                expires_at_unix_ms: Some(observed - 1000),
+            }],
+        };
+        store.restore_at(&snapshot, observed - 2000).unwrap();
+
+        assert_eq!(store.get(b"expired").unwrap(), None);
+        assert!(
+            store
+                .checkpoint_logged(1, |_| {
+                    Err(std::io::Error::other("simulated checkpoint failure"))
+                })
+                .is_err()
+        );
+        assert!(
+            store
+                .entries
+                .read()
+                .unwrap()
+                .contains_key(b"expired".as_slice())
+        );
+
+        let count = store
+            .checkpoint_logged(1, |checkpoint| {
+                assert!(checkpoint.entries.is_empty());
+                assert_eq!(checkpoint.last_sequence, 1);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(count, 0);
+        assert!(
+            !store
+                .entries
+                .read()
+                .unwrap()
+                .contains_key(b"expired".as_slice())
+        );
     }
 }
