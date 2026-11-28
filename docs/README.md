@@ -2,7 +2,7 @@
 
 Decision owner: @theruderaw.
 
-Retrospective ADRs document the implementation at [main `486ea08`](https://github.com/theruderaw/EmberDB/commit/486ea08a1102f4a6747906c7932d16e6cc659980). They do not imply that historical alternative selection or approval was independently verified. New proposals remain Proposed until explicitly decided; preserve superseded records and reference their replacements. Keep ADRs focused on architectural decisions, with context, decision, consequences and evidence. Implementation, approval and verification are distinct.
+Retrospective ADRs document the implementation at [main `486ea08`](https://github.com/theruderaw/EmberDB/commit/486ea08a1102f4a6747906c7932d16e6cc659980). They do not imply that historical alternative selection or approval was independently verified. Codex may independently create Proposed ADRs. Only @theruderaw may explicitly accept or reject them. Agents must not infer acceptance from implementation, passing tests, or CI, or accept an ADR on the owner's behalf. Preserve superseded records and reference their replacements. Keep ADRs focused on architectural decisions, with context, decision, consequences and evidence. Implementation, approval and verification are distinct.
 
 | ADR | Decision | Status |
 | --- | --- | --- |
