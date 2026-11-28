@@ -350,3 +350,59 @@ fn wal_recovery_survives_restart_without_duplicate_replay() {
     assert_eq!(snapshot.last_sequence, 2);
     assert_eq!(snapshot.entries[0].value, b"11");
 }
+
+#[test]
+fn startup_repairs_incomplete_wal_tail() {
+    let (directory, command, address) = create_server();
+
+    let config = directory.path().join("config.json");
+    let wal_path = directory.path().join("wal.log");
+
+    let complete = WalRecord {
+        kind: RecordKind::Command,
+        sequence: 1,
+        timestamp_unix_ms: 1000,
+        transaction_id: 0,
+        payload: encode_request(&Request::Set {
+            key: b"counter".to_vec(),
+            value: b"10".to_vec(),
+        })
+        .unwrap(),
+    }
+    .encode()
+    .unwrap();
+
+    let incomplete = WalRecord {
+        kind: RecordKind::Command,
+        sequence: 2,
+        timestamp_unix_ms: 2000,
+        transaction_id: 0,
+        payload: encode_request(&Request::Increment {
+            key: b"counter".to_vec(),
+        })
+        .unwrap(),
+    }
+    .encode()
+    .unwrap();
+
+    let mut bytes = complete.clone();
+    bytes.extend_from_slice(&incomplete[..20]);
+    fs::write(&wal_path, bytes).unwrap();
+
+    let mut server = TestServer::spawn(command);
+    server.wait_until_ready(&address);
+
+    // The incomplete increment must not be applied.
+    assert_eq!(run_cli(&config, "GET counter\nQUIT\n"), ["VALUE 10"]);
+
+    // Repair must finish before accepting connections.
+    assert_eq!(fs::read(&wal_path).unwrap(), complete);
+
+    server.shutdown();
+
+    let snapshot = load_snapshot(&directory.path().join("snapshot.json"))
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(snapshot.last_sequence, 1);
+}

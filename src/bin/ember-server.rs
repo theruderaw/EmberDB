@@ -6,6 +6,7 @@ use emberdb::persistence::save_snapshot;
 use emberdb::protocol::{read_frame, write_frame};
 use emberdb::store::Store;
 use emberdb::wal::lock::acquire_persistence_locks;
+use emberdb::wal::reader::discard_incomplete_tail;
 use emberdb::wal::recovery::recover;
 
 use std::io::{self, ErrorKind};
@@ -128,8 +129,15 @@ fn main() -> io::Result<()> {
 
     if recovery.wal.has_incomplete_tail() {
         eprintln!(
-            "WAL contains an incomplete tail of {} bytes",
+            "Repairing incomplete WAL tail: {} bytes",
             recovery.wal.incomplete_tail_len,
+        );
+
+        discard_incomplete_tail(&wal_path, &recovery.wal)?;
+
+        println!(
+            "WAL repaired successfully: {} valid bytes retained",
+            recovery.wal.valid_len,
         );
     }
 
