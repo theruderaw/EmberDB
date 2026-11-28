@@ -191,7 +191,7 @@ QUIT
 
     assert_eq!(snapshot["version"], emberdb::version::SNAPSHOT_VERSION);
 
-    assert_eq!(snapshot["last_sequence"], 0);
+    assert_eq!(snapshot["last_sequence"], 7);
     assert!(snapshot["entries"].is_array());
 
     // Ensure the short-lived key expires.
@@ -405,4 +405,62 @@ fn startup_repairs_incomplete_wal_tail() {
         .unwrap();
 
     assert_eq!(snapshot.last_sequence, 1);
+}
+
+#[test]
+fn acknowledged_mutations_survive_process_kill() {
+    let (directory, command, address) = create_server();
+    let config = directory.path().join("config.json");
+    let snapshot_path = directory.path().join("snapshot.json");
+    let wal_path = directory.path().join("wal.log");
+
+    let mut server = TestServer::spawn(command);
+    server.wait_until_ready(&address);
+
+    assert_eq!(
+        run_cli(&config, "SET counter 10\nINCR counter\nGET counter\nQUIT\n"),
+        ["OK", "INTEGER 11", "VALUE 11"],
+    );
+    let records = emberdb::wal::reader::read_wal(&wal_path).unwrap().records;
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[1].sequence, 2);
+
+    server.child.kill().unwrap();
+    assert!(!server.child.wait().unwrap().success());
+    assert!(!snapshot_path.exists());
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ember-server"));
+    configure_process(&mut command, &config);
+    let mut restored = TestServer::spawn(command);
+    restored.wait_until_ready(&address);
+
+    assert_eq!(
+        run_cli(&config, "GET counter\nINCR counter\nQUIT\n"),
+        ["VALUE 11", "INTEGER 12"],
+    );
+    restored.shutdown();
+
+    let snapshot = load_snapshot(&snapshot_path).unwrap().unwrap();
+    assert_eq!(snapshot.last_sequence, 3);
+    assert_eq!(snapshot.entries[0].value, b"12");
+}
+
+#[test]
+fn rejected_mutations_do_not_enter_wal() {
+    let (directory, command, address) = create_server();
+    let config = directory.path().join("config.json");
+    let wal_path = directory.path().join("wal.log");
+
+    let mut server = TestServer::spawn(command);
+    server.wait_until_ready(&address);
+
+    let responses = run_cli(&config, "SET counter invalid\nINCR counter\nGET counter\nQUIT\n");
+    assert_eq!(responses.len(), 3);
+    assert_eq!(responses[0], "OK");
+    assert!(responses[1].contains("400"));
+    assert_eq!(responses[2], "VALUE invalid");
+
+    let records = emberdb::wal::reader::read_wal(&wal_path).unwrap().records;
+    assert_eq!(records.len(), 1);
+    server.shutdown();
 }

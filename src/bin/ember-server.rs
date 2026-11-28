@@ -1,6 +1,5 @@
 use emberdb::codec::{CodecError, ErrorCode, Response, decode_request, encode_response};
-use emberdb::command::execute;
-use emberdb::config::{AppConfig, ServerConfig};
+use emberdb::config::{AppConfig, ServerConfig, WalSyncMode};
 use emberdb::connection::ConnectionLimiter;
 use emberdb::persistence::save_snapshot;
 use emberdb::protocol::{read_frame, write_frame};
@@ -8,6 +7,8 @@ use emberdb::store::Store;
 use emberdb::wal::lock::acquire_persistence_locks;
 use emberdb::wal::reader::discard_incomplete_tail;
 use emberdb::wal::recovery::recover;
+use emberdb::wal::runner::WalRunner;
+use emberdb::wal::writer::WalWriter;
 
 use std::io::{self, ErrorKind};
 use std::net::{TcpListener, TcpStream};
@@ -31,6 +32,7 @@ fn send_response(stream: &mut TcpStream, response: &Response) -> io::Result<()> 
 fn handle_client(
     mut stream: TcpStream,
     store: &Store,
+    wal: &WalRunner,
     config: &ServerConfig,
     shutdown: &AtomicBool,
 ) -> io::Result<()> {
@@ -69,7 +71,7 @@ fn handle_client(
         };
 
         let response = match decode_request(&payload) {
-            Ok(request) => execute(store, request),
+            Ok(request) => wal.execute(store, request),
 
             Err(CodecError::Malformed) => Response::Error(ErrorCode::BadRequest),
 
@@ -91,6 +93,12 @@ fn handle_client(
 fn main() -> io::Result<()> {
     // Configuration and shared server resources.
     let app_config = AppConfig::load()?;
+    if app_config.persistence.wal.sync_mode != WalSyncMode::Always {
+        return Err(io::Error::new(
+            ErrorKind::Unsupported,
+            "only always WAL synchronization is currently implemented",
+        ));
+    }
     let _persistence_locks = acquire_persistence_locks(
         &app_config.persistence.snapshot_path,
         &app_config.persistence.wal.path,
@@ -142,6 +150,18 @@ fn main() -> io::Result<()> {
             recovery.wal.valid_len,
         );
     }
+
+    let mut writer = WalWriter::open(&wal_path, last_sequence, recovery.wal.valid_len)?;
+    // An older WAL prefix cannot be followed by a new sequence beyond the
+    // checkpoint without leaving a gap. Reset it only after saving the snapshot.
+    if recovery
+        .wal
+        .last_sequence()
+        .is_some_and(|sequence| sequence < last_sequence)
+    {
+        writer.checkpoint(&snapshot_path, &recovery.snapshot)?;
+    }
+    let wal = Arc::new(WalRunner::new(writer));
 
     drop(recovery);
 
@@ -206,6 +226,7 @@ fn main() -> io::Result<()> {
 
                 // Clone shared state for the new worker.
                 let store = Arc::clone(&store);
+                let wal = Arc::clone(&wal);
                 let config = Arc::clone(&config);
                 let worker_shutdown = Arc::clone(&shutdown);
 
@@ -214,7 +235,9 @@ fn main() -> io::Result<()> {
                     // Dropping it releases the connection slot.
                     let _permit = permit;
 
-                    if let Err(error) = handle_client(stream, &store, &config, &worker_shutdown) {
+                    if let Err(error) =
+                        handle_client(stream, &store, &wal, &config, &worker_shutdown)
+                    {
                         eprintln!("Client error: {error}");
                     }
                 }) {
@@ -259,7 +282,7 @@ fn main() -> io::Result<()> {
         println!("All client connections closed");
 
         let snapshot = store
-            .snapshot_at_sequence(last_sequence)
+            .snapshot_at_sequence(wal.last_sequence()?)
             .map_err(|error| io::Error::other(format!("snapshot creation failed: {error:?}")))?;
 
         let parent = snapshot_path
