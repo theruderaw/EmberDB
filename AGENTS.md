@@ -13,7 +13,7 @@ Decision owner: @theruderaw. These rules apply to EmberDB, not other projects.
 
 ## Architecture decision records
 
-- Maintain ADRs in `docs/`; consult the current ADR index and the docs branch when the working branch lacks the records.
+- Maintain ADRs in `docs/adrs/` and consult `docs/README.md`. Maintain unresolved architectural decisions in `docs/decision-tracker/` in dependency order: record ID, question, alternatives, status, outcome and related ADR. Resolve or explicitly defer the current decision before progressing. The tracker does not grant acceptance or implementation authority. Consult the docs branch when the working branch lacks the records.
 - Codex may independently create and update **Proposed** ADRs, documenting context, alternatives, decision, consequences, and evidence. Keep one focused architectural decision per record.
 - Only @theruderaw may explicitly accept, reject, or approve superseding an ADR. Agents must not mark a proposal Accepted or Superseded on their own, or infer acceptance from implementation, CI, or a PR.
 - Preserve rejected and superseded records and link replacements. Distinguish retrospective implementation evidence from historical approval.
