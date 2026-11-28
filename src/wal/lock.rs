@@ -16,6 +16,7 @@ impl PersistenceLock {
         fs::create_dir_all(directory)?;
 
         let path = directory.join(LOCK_FILE_NAME);
+        validate_persistence_file(&path)?;
 
         let file = OpenOptions::new()
             .read(true)
@@ -36,6 +37,33 @@ impl PersistenceLock {
             Err(TryLockError::Error(error)) => Err(error),
         }
     }
+}
+
+// Directory locks protect names in the directory, not aliased inodes.
+// Reject aliases rather than silently following them outside the lock domain.
+fn validate_persistence_file(path: &Path) -> io::Result<()> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "persistence paths must be regular files, not symlinks",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.nlink() != 1 {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "persistence files must not have hard links",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn persistence_directory(path: &Path) -> io::Result<PathBuf> {
@@ -83,10 +111,15 @@ pub fn acquire_persistence_locks(
     directories.sort();
     directories.dedup();
 
-    directories
+    let locks = directories
         .iter()
         .map(|directory| PersistenceLock::acquire(directory))
-        .collect()
+        .collect::<io::Result<Vec<_>>>()?;
+
+    validate_persistence_file(snapshot_path)?;
+    validate_persistence_file(wal_path)?;
+
+    Ok(locks)
 }
 
 #[cfg(test)]
@@ -183,5 +216,23 @@ mod tests {
             result.is_err(),
             "second owner acquired the same WAL through a symlink"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn persistence_files_reject_hard_links() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let wal = first.path().join("wal.log");
+        fs::write(&wal, b"").unwrap();
+
+        let alias = second.path().join("alias.log");
+        fs::hard_link(&wal, &alias).unwrap();
+
+        for path in [&wal, &alias] {
+            let error =
+                acquire_persistence_locks(&first.path().join("snapshot.json"), path).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        }
     }
 }
