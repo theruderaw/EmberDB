@@ -19,6 +19,8 @@ concurrency:
 
 jobs:
   rust:
+    # The WAL branch already runs the same checks on push.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || github.head_ref != 'feat/write-ahead-log'
     name: Rust / Format / Clippy / Tests
     runs-on: ubuntu-latest
     timeout-minutes: 20
