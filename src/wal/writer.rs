@@ -6,6 +6,7 @@ use std::{
 
 use crate::{
     config::{WAL_CHECKPOINT_THRESHOLD_BYTES, WAL_MAX_SIZE_BYTES},
+    persistence::{Snapshot, save_snapshot},
     wal::record::WalRecord,
 };
 
@@ -114,6 +115,45 @@ impl WalWriter {
             self.failed = true;
             return Err(error);
         }
+
+        Ok(())
+    }
+
+    /// Persist a snapshot of the entire applied WAL prefix before resetting the log.
+    ///
+    /// The caller must serialize this operation with mutations and ensure there are
+    /// no transactions crossing the checkpoint boundary.
+    pub fn checkpoint(&mut self, path: &Path, snapshot: &Snapshot) -> io::Result<()> {
+        self.ensure_healthy()?;
+
+        if snapshot.last_sequence != self.last_sequence {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "snapshot sequence does not match WAL sequence",
+            ));
+        }
+
+        if snapshot.version != crate::version::SNAPSHOT_VERSION {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "unsupported snapshot version",
+            ));
+        }
+
+        // The durable snapshot must precede WAL truncation. If saving fails,
+        // retain the WAL and suspend writes rather than advancing the checkpoint.
+        if let Err(error) = save_snapshot(path, snapshot) {
+            self.failed = true;
+            return Err(error);
+        }
+
+        if let Err(error) = self.file.set_len(0) {
+            self.failed = true;
+            return Err(error);
+        }
+
+        self.size = 0;
+        self.sync()?;
 
         Ok(())
     }
@@ -313,5 +353,99 @@ mod tests {
         assert_eq!(fs::metadata(&path).unwrap().len(), size);
 
         assert!(writer.append(command_record(101)).is_err());
+    }
+
+    #[test]
+    fn checkpoint_resets_wal_without_resetting_sequence() {
+        use crate::persistence::{SnapshotEntry, load_snapshot};
+        use crate::wal::recovery::recover;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("wal.log");
+        let snapshot_path = directory.path().join("snapshot.json");
+        let mut writer = WalWriter::open(&path, 0, 0).unwrap();
+
+        writer.append(command_record(1)).unwrap();
+        let snapshot = Snapshot {
+            version: crate::version::SNAPSHOT_VERSION,
+            last_sequence: 1,
+            entries: vec![SnapshotEntry {
+                key: b"counter".to_vec(),
+                value: b"100".to_vec(),
+                expires_at_unix_ms: None,
+            }],
+        };
+
+        writer.checkpoint(&snapshot_path, &snapshot).unwrap();
+
+        assert_eq!(load_snapshot(&snapshot_path).unwrap(), Some(snapshot));
+        assert_eq!(writer.last_sequence(), 1);
+        assert_eq!(writer.size(), 0);
+        assert_eq!(fs::metadata(&path).unwrap().len(), 0);
+        assert!(!writer.checkpoint_required());
+
+        let record = WalRecord {
+            kind: RecordKind::Command,
+            sequence: 2,
+            timestamp_unix_ms: 1_800_000_000_001,
+            transaction_id: 0,
+            payload: encode_request(&Request::Increment {
+                key: b"counter".to_vec(),
+            })
+            .unwrap(),
+        };
+        writer.append(record).unwrap();
+        writer.sync().unwrap();
+        drop(writer);
+
+        let result = recover(&snapshot_path, &path, 1_800_000_000_002).unwrap();
+        assert_eq!(result.snapshot.last_sequence, 2);
+        assert_eq!(result.snapshot.entries[0].value, b"101");
+        assert_eq!(result.replayed_commands, 1);
+    }
+
+    #[test]
+    fn checkpoint_rejects_mismatched_sequence_without_truncating() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("wal.log");
+        let snapshot_path = directory.path().join("snapshot.json");
+        let mut writer = WalWriter::open(&path, 0, 0).unwrap();
+
+        writer.append(command_record(1)).unwrap();
+        let original = fs::read(&path).unwrap();
+        let snapshot = Snapshot {
+            version: crate::version::SNAPSHOT_VERSION,
+            last_sequence: 0,
+            entries: Vec::new(),
+        };
+
+        let error = writer.checkpoint(&snapshot_path, &snapshot).unwrap_err();
+
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert!(!snapshot_path.exists());
+        assert!(!writer.is_failed());
+    }
+
+    #[test]
+    fn failed_checkpoint_preserves_wal_and_suspends_writer() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("wal.log");
+        let snapshot_path = directory.path().join("missing").join("snapshot.json");
+        let mut writer = WalWriter::open(&path, 0, 0).unwrap();
+
+        writer.append(command_record(1)).unwrap();
+        let original = fs::read(&path).unwrap();
+        let snapshot = Snapshot {
+            version: crate::version::SNAPSHOT_VERSION,
+            last_sequence: 1,
+            entries: Vec::new(),
+        };
+
+        assert!(writer.checkpoint(&snapshot_path, &snapshot).is_err());
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert_eq!(writer.last_sequence(), 1);
+        assert!(writer.is_failed());
+        assert!(writer.append(command_record(2)).is_err());
     }
 }
